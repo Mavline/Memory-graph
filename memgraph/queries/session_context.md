@@ -1,28 +1,23 @@
 # session_context
 
-Pure-SQL boot context. Always the first memgraph action in a fresh session — either implicitly via agent startup integration or explicitly via `memgraph/memgraph session-context` (macOS/Linux) or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context` (Windows). No OpenAI call.
+Startup digest. Always the first memgraph action in a fresh session — either implicitly via agent startup integration or explicitly via `memgraph/memgraph session-context` (macOS/Linux) or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context` (Windows). Read-only SQL: no OpenAI call and no write to the DB.
 
-## What it projects
+## Why it is small
 
-1. `meta` snapshot — schema_version, storage, embedding_provider/model/dimensions, sqlite_vec_version, fts/vector_index flags.
-2. `active_policies` — every `policies` row with `status IN ('active','locked')`, newest first.
-3. `open_runs` — `runs` with `status IN ('planned','open','in_progress','awaiting_review','paused')`, joined to `tranches`.
-4. `active_tranches` — `tranches` with `status IN ('planned','open')`.
-5. `next_wf` — `MAX(workflow_tasks.sequence_no)+1` and the canonical `WF-<N>` string.
-6. `top_open_wf` — up to 15 `workflow_tasks` whose `status` is not a terminal state, ordered by `sequence_no ASC`.
-7. `recent_orchestration` — last 15 `orchestration_events` joined to `workflow_tasks` and `runs`.
-8. `generated_views.project_overview` and `generated_views.current_state` — full bodies.
+Claude Code replaces hook output above 10,000 characters with a 2,000-character preview; Codex cuts it near 2,500 tokens. The digest is capped at 6,000 characters (`SLICE_MAX_CHARS`) so every agent receives it whole. Each section has its own budget and prints how many records did not fit and the command that shows them.
 
-## Parameters
+## What it projects, in this order
 
-None.
+1. Standing rules and owner orders: active/locked `policies` and active `claim` rows of type `rule`, newest first.
+2. Recent decisions, then proposed ones.
+3. Active risks of the last 14 days.
+4. Unfinished work: open tranches, WFs, runs.
+5. The two latest events that carry a `next_action`.
+6. Next WF number; a `Maintenance:` line when a prune is due.
 
-## Cost
-
-Zero API calls.
+Replaced, retired and expired records are left out. `--format json` returns the complete dump, including both generated views rendered on the fly.
 
 ## When to re-run
 
-- Once per new session (auto).
-- After a long idle gap (>1h) inside an existing session, to refresh the agent's view of "open" state.
-- After any external change to the DB (user-side migration, manual SQL, other agent session writing in parallel).
+- Once per new session (auto), and after compaction.
+- After another session wrote to the same DB.

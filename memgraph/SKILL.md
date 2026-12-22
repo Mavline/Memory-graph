@@ -112,20 +112,19 @@ Only `OPENAI_API_KEY` is strictly required, and only for `recall` and embedding-
 
 ### Memory access
 
-memgraph is the primary interface to project memory. Commands return full data 
-by default — session context, recall hits, object bodies, timelines, evidence 
-chunks are not truncated. Use the repo-local wrapper for every operation:
-`memgraph/memgraph show <id>` for a specific object's full text,
-`memgraph/memgraph recall "<query>"` for hybrid FTS+vector search, and
-`memgraph/memgraph session-context` for current project state. On Windows, use
+memgraph is the primary interface to project memory. Start small and pull the
+rest: `memgraph/memgraph session-context` is a digest of up to 6,000 characters
+(it says how many records did not fit), `memgraph/memgraph recall "<query>"` is
+the hybrid FTS+vector search, `memgraph/memgraph show <id>` is one object's full
+text. Recall hits, object bodies and timelines are never truncated. On Windows, use
 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 <command>`;
 `pwsh` is an optional PowerShell 7 replacement, not a requirement.
 
 Startup integration should run the same wrapper's `session-context`: Claude can
 do this with a repo-local `.claude/settings.json` SessionStart hook; Codex
-should carry the same rule in project-local `AGENTS.md` and run the wrapper at
-session start or through any available local hook. When hook output exceeds an
-inline limit, read the persisted output file rather than re-invoking the command.
+and Antigravity should carry the same rule in project-local `AGENTS.md` and run
+the wrapper at session start or through any available local hook. The digest fits
+every agent's hook limit; never widen it by printing the JSON dump at startup.
 
 Markdown files in `memory-bank/` are a historical archive from the
 pre-migration era. They are preserved on disk for audit only and are
@@ -145,9 +144,9 @@ and update the DB through the appropriate `memgraph` write helper
 `write-claim`, etc.). Do not silently merge and do not fall back on
 markdown as authoritative.
 
-1. **Session start.** Startup integration runs `memgraph/memgraph session-context` automatically on macOS/Linux or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context` on Windows. No embedding call. Pure SQL projection of: active policies, open runs, top open WF, latest orchestration events, `project_overview` and `current_state` generated views. If startup integration is not installed, run it manually once per new session.
+1. **Session start.** Startup integration runs `memgraph/memgraph session-context` automatically on macOS/Linux or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context` on Windows. Read-only pure SQL, no embedding call: standing rules and owner orders, recent and proposed decisions, risks of the last 14 days, unfinished work, latest next steps, next WF number, and a maintenance line when a prune is due. `--format json` is the complete dump for scripts. If startup integration is not installed, run it manually once per new session.
 2. **Before any non-trivial task.** Run `memgraph/memgraph recall "<query>"` to hybrid-search (FTS5 + vector RRF). Triggers: "implement X", "fix Y", "refactor Z", "investigate bug", "why does … behave …", "is there a policy about …". One OpenAI embedding call (~$0.000003). Skip only for pure typo fixes, formatting-only diffs, or questions that can be answered from the current packet alone.
-3. **On unclear code behavior.** Run `memgraph/memgraph recall "<symptom phrase>" --type claim,event,decision`. Surfaces prior `claim(gotcha|risk|observation)` and `event(bug|fix|incident)` entries.
+3. **On unclear code behavior.** Run `memgraph/memgraph recall "<symptom phrase>" --type claim,event,decision`. Surfaces prior `claim(gotcha|risk|observation)` entries.
 4. **Before opening a new WF.** Run `memgraph/memgraph next-wf` to get the next valid `sequence_no` and the expected `wf_id` string. Pure SQL.
 5. **Before opening a new run.** Run `memgraph/memgraph next-run` for the next `sequence_no` + `run_id` skeleton. Pure SQL.
 6. **Policy lookup.** `memgraph/memgraph policy <name-fragment>` or `memgraph/memgraph recall "<topic>" --type policy`.
@@ -167,6 +166,7 @@ Every write goes through `memgraph` which handles the transactional insert into 
    - One embedding call for the composed `embedding_text`.
 2. **Non-trivial bug / gotcha / invariant.** After catching a runtime trap that future sessions must know about (race, silent fallback, TCP keepalive quirk, pre-commit hook, env-var precedence).
    - `memgraph write-claim --type gotcha --statement "…" [--entity <canonical>] [--confidence 0.0..1.0] [--evidence-chunk OBJ_ID]`
+   - A one-off order or a fact with a known end takes `--valid-until EPOCH`; it leaves recall and the digest by itself. Use `--type rule` only for standing rules: they head every startup digest.
    - Supported `--type`: `fact`, `requirement`, `constraint`, `assumption`, `rule`, `observation`, `gotcha`, `risk`, `status`.
 3. **Entity discovery / alias.** New service, module, external system, or a newly learned alias for an existing one.
    - `memgraph write-entity --type module --name backend.api.operations --display "Operations API" --aliases '["ops-api","operations"]' --summary "…"`
@@ -228,7 +228,11 @@ document CONTENT retrievable by hybrid recall alongside typed records.
 - Chunking is structural: ATX-heading sections with a size cap (long sections
   split on paragraph boundaries); the heading breadcrumb lands in
   `chunks.heading_path`; `extraction_status='parsed_structural'`.
-- Incremental: unchanged files are skipped by content hash; unchanged sections
+- Incremental: a file is skipped only when its content hash is unchanged AND
+  its active chunks are complete (exactly the chunks the file produces now,
+  each with its `index_docs`, FTS, vector and embedding-meta rows); an
+  incomplete index is repaired, re-embedding only the missing chunks, and a
+  pinned tombstone is left as it is. Unchanged sections
   are reused without re-embedding; stale chunks are deleted — unless referenced
   as evidence, then kept but fully de-indexed
   (`extraction_status='ignored'`, no `index_docs`/FTS/vector/embedding-meta
@@ -243,7 +247,11 @@ document CONTENT retrievable by hybrid recall alongside typed records.
   and never widens it: an explicit file outside the managed corpus (or outside
   the repo) is an error, and a directory expands only to its managed
   `**/*.md`. The Git commit boundary and the verifier cover exactly the
-  managed corpus, so nothing ingestable can bypass them.
+  managed corpus, so nothing ingestable can bypass them. Pruning: a full
+  `ingest-docs` removes every source that left the corpus or whose file is
+  missing; with `--paths` only a source under a selected entry whose file is
+  missing is pruned and every source outside the selection is kept;
+  `--no-prune` skips all pruning.
 - Explicit owner-approved archive exception: `--external-root <git-root>`
   imports exactly that archive's git-tracked `*.md` files into the target
   repository's same DB. Source keys are absolute paths, `source_role` is
@@ -297,16 +305,53 @@ document CONTENT retrievable by hybrid recall alongside typed records.
   records, not by ranking penalties).
 - Final projection: `object_type`, `title`, full `summary`, `score`,
   `raw_score`, `authority_weight`, and provenance/structured-row pointers.
-- Objects targeted by an active `invalidates` or `supersedes` edge are hidden
-  from current recall and session-context views by default. Their rows and edges
-  remain auditable through `show`; use `--include-invalidated` for historical
-  recall, which adds `invalidated_by` object IDs.
+- Hidden from recall and session-context by default: objects targeted by an
+  active `invalidates` or `supersedes` edge, records whose own status is
+  superseded, invalidated, rejected, retired or archived, and records past
+  `valid_until`. Their rows and edges remain auditable through `show`; use
+  `--include-invalidated` for historical recall, which adds `invalidated_by`
+  object IDs or `retired: true`. An edge written by mistake is undone with
+  `retract-relation`.
 
 Filters:
 
 - `--type policy,decision,claim,event,workflow_task,run,review_gate,orchestration_event,entity,view,chunk`
 - `--k <n>` (final result cap; default 20)
 - `--include-invalidated` (historical/audit mode)
+- `--archived` (word search, no API call, over what `prune` took out of the index)
+
+## Keeping memory current (`prune`)
+
+Records go stale in two ways, and each has its own tool.
+
+**By age** — process traces nobody needs in search any more. `memgraph prune`
+previews, `memgraph prune --apply` executes and compacts the file:
+
+| Leaves search | After |
+|---|---|
+| `claim` observation, status | 30 days |
+| `claim` fact | 90 days |
+| `orchestration_event`, `review_gate` (unless their WF is still open) | 30 days |
+| chunks of `.agent/tasks/**/spec.md` whose file did not change | 30 days |
+
+Never by age: rules, gotchas, risks, requirements, constraints, assumptions,
+decisions, policies, any claim with an active relation, any claim quoting the
+owner. Nothing is deleted: the row stays, `show` and `timeline` still print it,
+`recall --archived` finds it. If an archived fact is needed again, verify it and
+write it anew. An archived task spec returns to search when its file changes;
+`verify-doc-index` lists it in `archived_sources`.
+
+**By meaning** — a decision or rule replaced by a later one. Age cannot tell, so
+this is a judgement: `memgraph prune --pairs [N]` lists the closest pairs of live
+decisions, rules and policies. Where the newer record replaced the older one,
+write `write-relation --source <newer> --relation supersedes --target <older>`.
+Where a record is simply void, write the reason and close it in one step:
+`write-claim --type status --statement "#<id> no longer applies: <why>"
+--relation invalidates --relates-to <id>`. Unclear pairs go to the owner.
+
+When: the startup digest prints a `Maintenance:` line once 200 records are past
+their term or the file passes 50 MiB (GitHub refuses files over 100 MiB). Run
+the prune in that session, check the pairs, commit `.agent/memory.db`.
 
 ## Cost model
 

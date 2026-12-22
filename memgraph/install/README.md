@@ -118,7 +118,21 @@ Discipline and run the same wrapper command at session start (or through any
 available local hook). Keep `CLAUDE.md` as `@AGENTS.md` so Claude reads the same
 runtime rule.
 
-`session-context` is pure SQL, so startup works offline and before the key is set.
+Antigravity (`agy`) reads `AGENTS.md` from the start folder up to the repository
+root, so the same Startup Discipline rule covers it.
+
+`session-context` is read-only SQL, so startup works offline and before the key is
+set. Its digest stays under 6,000 characters because Claude Code shows only a
+2,000-character preview of hook output above 10,000 characters and Codex cuts it
+near 2,500 tokens. `AGENTS.md` has limits too: Codex reads 32 KiB of project
+instructions by default, Antigravity 24,000 bytes per file; keep it under 20 KB.
+
+## Updating the kit in a project
+
+Copy the canonical `memgraph/` over the project's copy, keeping its `venv/` and
+`vendor/`. If the project changed the engine, merge instead of overwriting
+(`git merge-file <project> <old canon> <new canon>`), and bring a generic fix
+back to the canon. Then run the tests, `session-context` and `verify-doc-index`.
 
 ## 6. Verify  (through the wrapper — never scripts/*.py directly)
 

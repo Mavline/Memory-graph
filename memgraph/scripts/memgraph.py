@@ -2,8 +2,11 @@
 """memgraph skill entrypoint.
 
 Subcommands:
-    session-context       Pure-SQL context for a fresh session (no API call).
-    recall "<query>"      Hybrid FTS + vector recall (1 embedding call).
+    session-context       Startup digest for a fresh session (pure SQL, read-only).
+    recall "<query>"      Hybrid FTS + vector recall (1 embedding call);
+                           --archived searches what prune took out of the index.
+    prune                  Preview / --apply: old process records leave the
+                           search index, their rows stay in the database.
     show <object_id>      Full text of one object: typed row, body, evidence
                            chunk, every incoming + outgoing relation.
     next-wf               Next workflow_task.sequence_no + WF-<N>.
@@ -26,6 +29,7 @@ Subcommands:
     write-review          Insert review_gate.
     write-policy          Insert a policy (retires older one if given).
     write-relation        Insert a typed edge into relations.
+    retract-relation      Retract one typed edge (kept as history).
 
 All writes are transactional across objects + structured-table + index_docs
 + memory_vec + embedding_meta, and emit JSON on stdout.
@@ -69,6 +73,22 @@ MAX_EMBED_BATCH = 100
 INGEST_ATX_RE = re.compile(r'^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$')
 INGEST_FENCE_RE = re.compile(r'^ {0,3}(`{3,}|~{3,})')
 INGEST_DATE_RE = re.compile(r'\d{4}-\d{2}-\d{2}')
+
+RELATION_TYPES = ["about", "mentions", "evidence_for", "relates_to",
+                  "parent_of", "depends_on", "blocks", "solves", "caused_by",
+                  "supersedes", "invalidates", "implements", "changes",
+                  "documents", "contradicts"]
+
+# Startup slice: Claude Code replaces hook output above 10,000 characters with a
+# 2,000-character preview, Codex cuts it near 2,500 tokens. 6,000 fits both.
+SLICE_MAX_CHARS = 6000
+
+# prune: days a record stays in search. Types not listed here (rule, gotcha,
+# risk, requirement, constraint, assumption, decisions, policies) never age out.
+PRUNE_CLAIM_DAYS = {"observation": 30, "status": 30, "fact": 90}
+PRUNE_PROCESS_DAYS = 30
+ARCHIVED_SPEC_ROLE = "task_spec_archived"
+GITHUB_FILE_LIMIT = 100 * 1024 * 1024
 
 # ---------------------------------------------------------------------------
 # Infrastructure
@@ -153,6 +173,16 @@ def connect(db_path: Path, need_vec: bool = False) -> sqlite3.Connection:
 
 def now_utc() -> int:
     return int(time.time())
+
+
+def parse_effective_from(value: str) -> int:
+    """Unix epoch seconds, or an ISO calendar date taken at UTC midnight."""
+    if re.fullmatch(r"-?\d+", value):
+        return int(value)
+    try:
+        return calendar.timegm(time.strptime(value, "%Y-%m-%d"))
+    except (OverflowError, ValueError):
+        raise argparse.ArgumentTypeError("expected epoch seconds or YYYY-MM-DD") from None
 
 
 def sha256_text(text: str) -> str:
@@ -611,7 +641,7 @@ def apply_generated_view_refresh_plan(
         materialize(
             conn,
             object_id,
-            "generated_view",
+            "view",  # objects.object_type allows 'view', not 'generated_view'
             title=title,
             summary=str(item["summary"]),
             body=new_body,
@@ -676,7 +706,7 @@ def refresh_generated_views(
         write_conn.execute("COMMIT")
     except BaseException:
         try:
-            write_conn.execute("ROLLBACK")
+            write_conn.rollback()
         except sqlite3.Error:
             pass
         raise
@@ -715,12 +745,174 @@ def cmd_refresh_views(args: argparse.Namespace) -> None:
 # Read commands
 
 
+def _clip(text: Any, limit: int) -> str:
+    one_line = " ".join(str(text or "").split())
+    return one_line if len(one_line) <= limit else one_line[: limit - 1].rstrip() + "…"
+
+
+def _live_sql(alias: str, *, validity: bool = True) -> str:
+    """SQL condition: the row is neither replaced by another record nor expired."""
+    cond = f"""NOT EXISTS (
+        SELECT 1 FROM relations inv
+        WHERE inv.target_object_id = {alias}.object_id
+          AND inv.relation IN ('invalidates','supersedes') AND inv.status = 'active')"""
+    if validity:
+        cond += f" AND ({alias}.valid_until IS NULL OR {alias}.valid_until > {now_utc()})"
+    return cond
+
+
+OPEN_RUN_SQL = "('planned','open','in_progress','awaiting_review','paused')"
+CLOSED_WF_SQL = (
+    "('done','done_no_findings','done_with_findings','accepted','closed','cancelled','published')"
+)
+
+
+def render_startup_slice(conn: sqlite3.Connection, db_size: int = 0) -> str:
+    """Digest for a fresh session, never longer than SLICE_MAX_CHARS.
+
+    Every section has its own character budget and says how many records did
+    not fit, so nothing is dropped silently. Steady records come first and the
+    volatile ones last. Pure SQL: no writes and no API call."""
+    out = [
+        "=== memgraph startup slice ===",
+        "A digest, not the whole memory; commands go through the repo wrapper memgraph/memgraph. "
+        "Before non-trivial work: memgraph recall \"<topic>\"; full text of #N: memgraph show N.",
+    ]
+
+    def section(title: str, budget: int, rows: Sequence[str], more: str) -> None:
+        if not rows:
+            return
+        shown: List[str] = []
+        used = 0
+        for row in rows:
+            if used + len(row) + 1 > budget:
+                break
+            shown.append(row)
+            used += len(row) + 1
+        out.extend(["", f"{title} ({len(rows)}):", *shown])
+        if len(shown) < len(rows):
+            out.append(f"- … {len(rows) - len(shown)} more: {more}")
+
+    def day(epoch: Optional[int]) -> str:
+        return time.strftime("%Y-%m-%d", time.gmtime(int(epoch))) if epoch else "—"
+
+    def dated(oid: int, epoch: Optional[int], text: str, limit: int) -> str:
+        # Most records open with their own date; do not spend the budget on it twice.
+        text = re.sub(r"^\s*\d{4}-\d{2}-\d{2}[.,:;]?\s+", "", str(text or ""))
+        return f"- #{oid} {day(epoch)} {_clip(text, limit)}"
+
+    section(
+        "Standing rules and owner orders, newest first", 1600,
+        [
+            dated(oid, ts, text, 170)
+            for oid, ts, text in conn.execute(
+                f"""
+                SELECT p.object_id, p.effective_from AS ts, p.policy_name || ': ' || p.policy_text
+                FROM policies p
+                WHERE p.status IN ('active','locked') AND {_live_sql('p', validity=False)}
+                UNION ALL
+                SELECT c.object_id, c.recorded_at, c.statement
+                FROM claims c
+                WHERE c.status = 'active' AND c.claim_type = 'rule' AND {_live_sql('c')}
+                ORDER BY ts DESC, 1 DESC
+                """
+            )
+        ],
+        "memgraph recall \"<topic>\" --type policy,claim",
+    )
+    for title, status, budget in (
+        ("Recent decisions", "active", 1000),
+        ("Proposed, not yet adopted", "proposed", 300),
+    ):
+        section(
+            title, budget,
+            [
+                dated(oid, ts, text, 140)
+                for oid, ts, text in conn.execute(
+                    f"""
+                    SELECT d.object_id, COALESCE(d.decided_at, d.updated_at), d.title
+                    FROM decisions d WHERE d.status = ? AND {_live_sql('d')}
+                    ORDER BY 2 DESC, d.id DESC
+                    """,
+                    (status,),
+                )
+            ],
+            "memgraph recall \"<topic>\" --type decision",
+        )
+    section(
+        "Risks of the last 14 days", 400,
+        [
+            dated(oid, ts, text, 120)
+            for oid, ts, text in conn.execute(
+                f"""
+                SELECT c.object_id, c.recorded_at, c.statement FROM claims c
+                WHERE c.status = 'active' AND c.claim_type = 'risk' AND {_live_sql('c')}
+                  AND c.recorded_at >= ? ORDER BY c.recorded_at DESC, c.id DESC
+                """,
+                (now_utc() - 14 * 86400,),
+            )
+        ],
+        "memgraph recall \"<topic>\" --type claim",
+    )
+    section(
+        "Unfinished work", 1000,
+        [
+            f"- {name} [{status}] {_clip(title, 110)}"
+            for name, status, title in conn.execute(
+                f"""
+                SELECT name, status, title FROM (
+                    SELECT 'tranche ' || tranche_name AS name, status, scope AS title,
+                           0 AS kind, opened_at AS seq
+                    FROM tranches WHERE status IN ('planned','open')
+                    UNION ALL
+                    SELECT wf_id, status, title, 1, sequence_no
+                    FROM workflow_tasks WHERE status NOT IN {CLOSED_WF_SQL}
+                    UNION ALL
+                    SELECT run_id, status, run_title, 2, sequence_no
+                    FROM runs WHERE status IN {OPEN_RUN_SQL}
+                ) ORDER BY kind, seq DESC
+                """
+            )
+        ],
+        "memgraph session-context --format json; close what is finished",
+    )
+    section(
+        "Latest recorded next steps", 700,
+        [
+            f"- {day(ts)} {wf or run or ''} {_clip(details, 120)} | next: {_clip(step, 180)}"
+            for ts, wf, run, details, step in conn.execute(
+                """
+                SELECT oe.happened_at, wt.wf_id, r.run_id, oe.details, oe.next_action
+                FROM orchestration_events oe
+                LEFT JOIN workflow_tasks wt ON wt.id = oe.task_id
+                LEFT JOIN runs r ON r.id = oe.run_id
+                WHERE TRIM(oe.next_action) <> ''
+                ORDER BY oe.happened_at DESC, oe.id DESC LIMIT 2
+                """
+            )
+        ],
+        "memgraph timeline --run <run_id>",
+    )
+
+    out.append("")
+    next_wf = conn.execute("SELECT COALESCE(MAX(sequence_no),0)+1 FROM workflow_tasks").fetchone()[0]
+    out.append(f"Next WF: WF-{next_wf}")
+    due = sum(len(ids) for ids in prune_candidates(conn).values())
+    if due >= 200 or db_size > GITHUB_FILE_LIMIT // 2:
+        out.append(
+            f"Maintenance: {due} records are past their search term, memory.db is "
+            f"{db_size / 1048576:.0f} MiB (GitHub refuses files over 100 MiB). "
+            "Preview: memgraph prune; run: memgraph prune --apply"
+        )
+    out.append("=== end of slice ===")
+    return "\n".join(out)
+
+
 def cmd_session_context(args: argparse.Namespace) -> None:
     db_path = resolve_db_path()
-    try:
-        refresh_generated_views(db_path, dry_run=False)
-    except (Exception, SystemExit) as exc:
-        log(f"warning: refresh-views --all failed; continuing with stale generated_views: {exc}")
+    if args.format == "text":
+        print(render_startup_slice(connect(db_path), db_path.stat().st_size))
+        return
     conn = connect(db_path, need_vec=False)
     data: Dict[str, Any] = {}
 
@@ -784,6 +976,7 @@ def cmd_session_context(args: argparse.Namespace) -> None:
             LEFT JOIN workflow_tasks wt ON wt.id = oe.task_id
             LEFT JOIN runs r ON r.id = oe.run_id
             ORDER BY oe.happened_at DESC
+            LIMIT 15
             """
         )
     ]
@@ -1095,178 +1288,14 @@ def cmd_session_context(args: argparse.Namespace) -> None:
         )
     ]
 
+    # Rendered from source_query on the fly: always current, nothing is written.
     data["views"] = {}
-    for name in ("project_overview", "current_state"):
-        row = conn.execute(
-            "SELECT title, body FROM generated_views WHERE view_name=?",
-            (name,),
-        ).fetchone()
-        if row:
-            data["views"][name] = {"title": row[0], "body": row[1]}
+    for item in collect_generated_view_refresh_plan(conn):
+        if item["view_name"] in (PROJECT_OVERVIEW_VIEW_NAME, CURRENT_STATE_VIEW_NAME):
+            data["views"][item["view_name"]] = {"title": item["title"], "body": item["new_body"]}
 
-    if args.format == "json":
-        json.dump({"ok": True, "context": data}, sys.stdout, ensure_ascii=False, indent=2)
-        sys.stdout.write("\n")
-        return
-
-    # Compact text format (default) — suitable for agent startup integration.
-    out: List[str] = []
-    out.append("=== memgraph session context ===")
-    out.append(
-        f"db: {resolve_db_path()} | "
-        f"embed: {data['meta'].get('embedding_model')}({data['meta'].get('embedding_dimensions')})"
-    )
-    out.append("")
-    out.append(f"Active policies ({len(data['active_policies'])}):")
-    for p in data["active_policies"]:
-        out.append(f"  - [{p['status']}] {p['policy_name']} ({p['scope']})")
-    out.append("")
-    out.append(f"Open runs ({len(data['open_runs'])}):")
-    for r in data["open_runs"]:
-        out.append(f"  - {r['run_id']} seq={r['sequence_no']} {r['status']} tranche={r['tranche']}")
-    out.append("")
-    out.append(f"Next WF: {data['next_wf']['wf_id']} (sequence_no={data['next_wf']['sequence_no']})")
-    out.append("")
-    out.append("Active tranches:")
-    for t in data["active_tranches"]:
-        out.append(f"  - {t['tranche_name']} | {t['milestone']} | {t['phase']} | {t['status']}")
-    out.append("")
-    out.append("Top open WF:")
-    for w in data["top_open_wf"]:
-        out.append(f"  - {w['wf_id']} [{w['status']}] {w['agent_role']} :: {w['title']}")
-    out.append("")
-    out.append("Recent orchestration:")
-    for e in data["recent_orchestration"]:
-        out.append(
-            f"  - {e['event_type']} ts={e['happened_at']} "
-            f"wf={e['wf_id']} run={e['run_id']} {e['agent_role'] or ''}"
-        )
-
-    def _ts(epoch: Optional[int]) -> str:
-        if not epoch:
-            return "—"
-        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(epoch)))
-
-    def _block(body: Optional[str], label: str) -> None:
-        if not body:
-            return
-        out.append(f"    {label}:")
-        for line in body.splitlines():
-            out.append(f"      {line}")
-
-    # --- operational layer -------------------------------------------------
-    out.append("")
-    out.append(f"Recent tranche events (14d, {len(data['recent_tranche_events'])}):")
-    for e in data["recent_tranche_events"]:
-        tranche = f" tranche={e['tranche_name']}" if e["tranche_name"] else ""
-        agent = f" agent={e['agent_role']}" if e["agent_role"] else ""
-        out.append(f"  - [{e['event_type']}] {_ts(e['happened_at'])}{tranche}{agent}")
-        _block(e["details"], "details")
-        _block(e["next_action"], "next_action")
-
-    out.append("")
-    out.append(f"Current tranches ({len(data['current_tranches'])}):")
-    for t in data["current_tranches"]:
-        out.append(
-            f"  - {t['tranche_name']} [{t['status']}] "
-            f"{t['milestone']}/{t['phase']} "
-            f"(opened {_ts(t['opened_at'])}"
-            + (f", closed {_ts(t['closed_at'])}" if t['closed_at'] else "")
-            + ")"
-        )
-        _block(t["scope"], "scope")
-        _block(t["deferred_to_next"], "deferred_to_next")
-
-    out.append("")
-    out.append(f"Recent run closeouts ({len(data['recent_run_closeouts'])}):")
-    for r in data["recent_run_closeouts"]:
-        tranche = f" tranche={r['tranche_name']}" if r["tranche_name"] else ""
-        out.append(
-            f"  - {r['run_id']} seq={r['sequence_no']} [{r['status']}] "
-            f"closed {_ts(r['closed_at'])}{tranche}"
-        )
-        if r["run_title"]:
-            out.append(f"      title: {r['run_title']}")
-        _block(r["boundary_decision"], "boundary_decision")
-        if r["latest_event"]:
-            ev = r["latest_event"]
-            out.append(
-                f"      latest event: [{ev['event_type']}] "
-                f"{_ts(ev['happened_at'])}"
-            )
-            _block(ev["details"], "  details")
-            _block(ev["next_action"], "  next_action")
-
-    out.append("")
-    out.append(f"Deferred items ({len(data['deferred_items'])}):")
-    for e in data["deferred_items"]:
-        tranche = f" tranche={e['tranche_name']}" if e["tranche_name"] else ""
-        out.append(f"  - [{e['event_type']}] {_ts(e['happened_at'])}{tranche}")
-        _block(e["details"], "details")
-        _block(e["next_action"], "next_action")
-
-    # --- knowledge layer ---------------------------------------------------
-    out.append("")
-    out.append(f"Recent adopted decisions ({len(data['recent_decisions'])}):")
-    for d in data["recent_decisions"]:
-        out.append(
-            f"  - #{d['decision_id']} [{d['status']}] {d['title']} "
-            f"(decided {_ts(d['decided_at'])})"
-        )
-        if d["summary"]:
-            out.append(f"      summary: {d['summary']}")
-        if d["rationale"]:
-            out.append(f"      rationale: {d['rationale']}")
-        if d["consequences"]:
-            out.append(f"      consequences: {d['consequences']}")
-
-    out.append("")
-    out.append(f"Current baseline ({len(data['current_baseline'])} claims):")
-    for c in data["current_baseline"]:
-        out.append(
-            f"  - [{c['claim_type']}] {c['statement']} "
-            f"({c['entity']} | {c['entity_type']})"
-        )
-
-    deferred_claims = data["deferred_next"]["claims"]
-    proposed = data["deferred_next"]["proposed_decisions"]
-    out.append("")
-    out.append(
-        f"Deferred / next candidates "
-        f"(status-claims={len(deferred_claims)}, proposed-decisions={len(proposed)}):"
-    )
-    for c in deferred_claims:
-        out.append(f"  - claim: {c['statement']}  [recorded {_ts(c['recorded_at'])}]")
-    for d in proposed:
-        out.append(
-            f"  - proposed #{d['decision_id']}: {d['title']} "
-            f"(since {_ts(d['decided_at'])})"
-        )
-        if d["summary"]:
-            out.append(f"      summary: {d['summary']}")
-        if d["rationale"]:
-            out.append(f"      rationale: {d['rationale']}")
-        if d["consequences"]:
-            out.append(f"      consequences: {d['consequences']}")
-
-    out.append("")
-    out.append(f"Recent blockers (last 14d, {len(data['recent_blockers'])}):")
-    for c in data["recent_blockers"]:
-        out.append(
-            f"  - risk: {c['statement']}  "
-            f"(confidence={c['confidence']}, recorded {_ts(c['recorded_at'])})"
-        )
-
-    if "project_overview" in data["views"]:
-        out.append("")
-        out.append("--- project_overview ---")
-        out.append(data["views"]["project_overview"]["body"])
-    if "current_state" in data["views"]:
-        out.append("")
-        out.append("--- current_state ---")
-        out.append(data["views"]["current_state"]["body"])
-    out.append("=== end memgraph session context ===")
-    print("\n".join(out))
+    json.dump({"ok": True, "context": data}, sys.stdout, ensure_ascii=False, indent=2)
+    sys.stdout.write("\n")
 
 
 def _recall_source_metadata(
@@ -1319,6 +1348,29 @@ def _recall_invalidation_sources(
     return result
 
 
+def _recall_retired_ids(conn: sqlite3.Connection, object_ids: Sequence[int]) -> Set[int]:
+    """Candidates whose own row says they no longer hold: retired by status
+    or past valid_until. Replacement edges are resolved separately."""
+    if not object_ids:
+        return set()
+    marks = ",".join("?" * len(object_ids))
+    ids = list(object_ids)
+    rows = conn.execute(
+        f"""
+        SELECT object_id FROM claims WHERE object_id IN ({marks})
+          AND (status IN ('superseded','invalidated','archived') OR valid_until <= ?)
+        UNION
+        SELECT object_id FROM decisions WHERE object_id IN ({marks})
+          AND (status IN ('superseded','invalidated','rejected','archived') OR valid_until <= ?)
+        UNION
+        SELECT object_id FROM policies WHERE object_id IN ({marks})
+          AND status IN ('retired','superseded')
+        """,
+        [*ids, now_utc(), *ids, now_utc(), *ids],
+    ).fetchall()
+    return {int(row[0]) for row in rows}
+
+
 def _rank_recall_scores(
     ordered_scores: Sequence[Tuple[int, float]],
     source_metadata: Dict[int, Dict[str, str]],
@@ -1348,10 +1400,236 @@ def _rank_recall_scores(
     )
 
 
+# ---------------------------------------------------------------------------
+# prune: old process records leave the search index, never the database
+
+
+# Records carrying the owner's words or verdict never age out, whatever type they
+# were saved as. Deliberately wide: a kept trace costs little, a lost order a lot.
+# LIKE ignores case only for ASCII, so Cyrillic stems start at the second letter.
+_OWNER_WORDS = (
+    "%verbatim%", "%ословн%", "%owner%«%", "%ладел%«%", "%«%ладел%",
+    "%owner instruction%", "%owner order%", "%owner directive%", "%owner decision%",
+    "%owner ratif%", "%owner approv%", "%owner reject%", "%owner authoriz%", "%owner said%",
+    "%аспоряжени%ладел%", "%казани%ладел%", "%ешени%ладел%", "%риказ%ладел%",
+    "%оручени%ладел%", "%ладелец:%", "%ладелец%отклонил%", "%ладелец%утвердил%",
+    "%ладелец%одобрил%", "%ладелец%разрешил%", "%ладелец%запретил%", "%ладелец%решил%",
+    "%ладелец%велел%", "%ладелец%поручил%", "%ладелец%выбрал%",
+)
+
+
+def prune_candidates(conn: sqlite3.Connection) -> Dict[str, List[int]]:
+    """Object ids that are still in search but past their term, by category."""
+    now = now_utc()
+    owner = " OR ".join(["c.statement LIKE ?"] * len(_OWNER_WORDS))
+    plan: Dict[str, List[int]] = {}
+
+    def collect(name: str, sql: str, params: Sequence[Any]) -> None:
+        plan[name] = [
+            int(row[0])
+            for row in conn.execute(
+                f"SELECT x.object_id FROM ({sql}) x JOIN index_docs i ON i.object_id = x.object_id",
+                list(params),
+            )
+        ]
+
+    for claim_type, days in PRUNE_CLAIM_DAYS.items():
+        collect(
+            f"claim:{claim_type} older than {days}d",
+            f"""
+            SELECT c.object_id FROM claims c
+            WHERE c.claim_type = ? AND c.recorded_at < ? AND NOT ({owner})
+              AND NOT EXISTS (
+                SELECT 1 FROM relations r WHERE r.status = 'active'
+                  AND r.source_object_id = c.object_id)
+              AND NOT EXISTS (
+                SELECT 1 FROM relations r WHERE r.status = 'active'
+                  AND r.target_object_id = c.object_id)
+            """,
+            [claim_type, now - days * 86400, *_OWNER_WORDS],
+        )
+    cutoff = now - PRUNE_PROCESS_DAYS * 86400
+    open_task = f"""
+        EXISTS (SELECT 1 FROM workflow_tasks wt
+                WHERE wt.id = x.task_id AND wt.status NOT IN {CLOSED_WF_SQL})"""
+    collect(
+        f"orchestration_event older than {PRUNE_PROCESS_DAYS}d",
+        f"SELECT x.object_id FROM orchestration_events x WHERE x.happened_at < ? AND NOT {open_task}",
+        [cutoff],
+    )
+    collect(
+        f"review_gate older than {PRUNE_PROCESS_DAYS}d",
+        f"SELECT x.object_id FROM review_gates x WHERE x.created_at < ? AND NOT {open_task}",
+        [cutoff],
+    )
+    collect(
+        f"task_spec unchanged for {PRUNE_PROCESS_DAYS}d",
+        """
+        SELECT k.object_id FROM chunks k JOIN sources src ON src.id = k.source_id
+        WHERE src.source_role = 'task_spec' AND src.imported_at < ?
+        """,
+        [cutoff],
+    )
+    return plan
+
+
+def apply_prune(conn: sqlite3.Connection, plan: Dict[str, List[int]]) -> None:
+    """Drop the search projections of the planned records in one transaction.
+
+    Typed rows and chunk texts stay. memory_vec is rebuilt because vec0 does
+    not return the space of deleted rows."""
+    vec_ddl = conn.execute("SELECT sql FROM sqlite_master WHERE name='memory_vec'").fetchone()[0]
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("CREATE TEMP TABLE cold(id INTEGER PRIMARY KEY)")
+        conn.executemany(
+            "INSERT OR IGNORE INTO cold VALUES (?)", ((i,) for ids in plan.values() for i in ids)
+        )
+        vectors = conn.execute(
+            "SELECT rowid, embedding FROM memory_vec WHERE rowid NOT IN (SELECT id FROM cold)"
+        ).fetchall()
+        conn.execute("UPDATE claims SET status='archived' WHERE object_id IN (SELECT id FROM cold)")
+        conn.execute(
+            """
+            UPDATE sources SET source_role=? WHERE id IN (
+                SELECT source_id FROM chunks WHERE object_id IN (SELECT id FROM cold))
+            """,
+            (ARCHIVED_SPEC_ROLE,),
+        )
+        conn.execute(
+            "UPDATE chunks SET extraction_status='ignored' WHERE object_id IN (SELECT id FROM cold)"
+        )
+        conn.execute("DELETE FROM index_docs WHERE object_id IN (SELECT id FROM cold)")
+        conn.execute("DELETE FROM embedding_meta WHERE object_id IN (SELECT id FROM cold)")
+        conn.execute("DROP TABLE memory_vec")
+        conn.execute(vec_ddl)
+        conn.executemany("INSERT INTO memory_vec(rowid, embedding) VALUES (?,?)", vectors)
+        conn.execute("DROP TABLE cold")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def similar_pairs(conn: sqlite3.Connection, limit: int) -> List[Dict[str, Any]]:
+    """Closest pairs of live decisions/rules/policies, for a human-level check
+    of whether the newer one replaced the older one. Age alone cannot tell."""
+    rows = conn.execute(
+        f"""
+        WITH live AS (
+            SELECT d.object_id, d.title AS text, COALESCE(d.decided_at, d.updated_at) AS ts
+            FROM decisions d WHERE d.status = 'active' AND {_live_sql('d')}
+            UNION ALL
+            SELECT c.object_id, c.statement, c.recorded_at
+            FROM claims c WHERE c.status = 'active' AND c.claim_type = 'rule' AND {_live_sql('c')}
+            UNION ALL
+            SELECT p.object_id, p.policy_name, p.effective_from
+            FROM policies p WHERE p.status IN ('active','locked') AND {_live_sql('p', validity=False)}
+        ), vecs AS MATERIALIZED (
+            SELECT live.*, v.embedding FROM live JOIN memory_vec v ON v.rowid = live.object_id
+        )
+        SELECT a.object_id, a.ts, a.text, b.object_id, b.ts, b.text,
+               vec_distance_cosine(a.embedding, b.embedding) AS distance
+        FROM vecs a JOIN vecs b ON (a.ts, a.object_id) < (b.ts, b.object_id)
+        ORDER BY distance LIMIT ?
+        """,
+        (limit,),
+    ).fetchall()
+    return [
+        {
+            "older": int(a), "older_date": time.strftime("%Y-%m-%d", time.gmtime(ats)),
+            "older_text": _clip(at, 200),
+            "newer": int(b), "newer_date": time.strftime("%Y-%m-%d", time.gmtime(bts)),
+            "newer_text": _clip(bt, 200), "similarity": round(1 - float(dist), 3),
+        }
+        for a, ats, at, b, bts, bt, dist in rows
+    ]
+
+
+def cmd_prune(args: argparse.Namespace) -> None:
+    db_path = resolve_db_path()
+    conn = connect(db_path, need_vec=True)
+    if args.pairs:
+        json.dump({"ok": True, "pairs": similar_pairs(conn, args.pairs)}, sys.stdout,
+                  ensure_ascii=False, indent=1)
+        sys.stdout.write("\n")
+        return
+    plan = prune_candidates(conn)
+    result: Dict[str, Any] = {
+        "ok": True,
+        "applied": False,
+        "leaving_search": {name: len(ids) for name, ids in plan.items()},
+        "total": sum(len(ids) for ids in plan.values()),
+        "in_search_before": conn.execute("SELECT COUNT(*) FROM index_docs").fetchone()[0],
+        "size_mib_before": round(db_path.stat().st_size / 1048576, 1),
+    }
+    if not args.apply:
+        samples = [i for ids in plan.values() for i in ids[:3]]
+        marks = ",".join("?" * len(samples))
+        result["samples"] = [
+            f"#{oid} {_clip(title, 120)}"
+            for oid, title in conn.execute(
+                f"SELECT object_id, title FROM index_docs WHERE object_id IN ({marks})", samples
+            )
+        ]
+        result["next"] = "memgraph prune --apply; nothing is deleted, see recall --archived"
+    elif result["total"]:
+        apply_prune(conn, plan)
+        result["applied"] = True
+        try:  # space only; another open session may hold the file
+            conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('optimize')")
+            conn.execute("VACUUM")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.OperationalError as exc:
+            log(f"pruned, but the file was not compacted: {exc}")
+        result["in_search_after"] = conn.execute("SELECT COUNT(*) FROM index_docs").fetchone()[0]
+        result["size_mib_after"] = round(db_path.stat().st_size / 1048576, 1)
+    json.dump(result, sys.stdout, ensure_ascii=False)
+    sys.stdout.write("\n")
+
+
+def recall_archived(args: argparse.Namespace) -> None:
+    """Word search over records without a search projection. No API call."""
+    conn = connect(resolve_db_path())
+    words = [w for w in re.findall(r"\w+", args.query.casefold()) if len(w) > 2]
+    rows = conn.execute(
+        """
+        SELECT x.object_id, x.kind, x.ts, x.text FROM (
+            SELECT object_id, 'claim' AS kind, recorded_at AS ts, statement AS text FROM claims
+            UNION ALL
+            SELECT object_id, 'orchestration_event', happened_at, details || ' ' || next_action
+            FROM orchestration_events
+            UNION ALL
+            SELECT object_id, 'review_gate', created_at, findings_summary FROM review_gates
+            UNION ALL
+            SELECT object_id, 'chunk', imported_at, heading_path || ' ' || body FROM chunks
+        ) x WHERE NOT EXISTS (SELECT 1 FROM index_docs i WHERE i.object_id = x.object_id)
+        """
+    ).fetchall()
+    scored = []
+    for oid, kind, ts, text in rows:
+        folded = str(text).casefold()
+        matched = sum(word in folded for word in words)
+        if matched:
+            scored.append((matched, int(ts), int(oid), str(kind), str(text)))
+    scored.sort(reverse=True)
+    hits = [
+        {"object_id": oid, "object_type": kind, "date": time.strftime("%Y-%m-%d", time.gmtime(ts)),
+         "words_matched": f"{matched}/{len(words)}", "text": _clip(text, 400)}
+        for matched, ts, oid, kind, text in scored[: max(1, int(args.k))]
+    ]
+    json.dump({"ok": True, "query": args.query, "archived": True, "count": len(hits), "hits": hits},
+              sys.stdout, ensure_ascii=False)
+    sys.stdout.write("\n")
+
+
 def cmd_recall(args: argparse.Namespace) -> None:
     query = args.query
     if not query or not query.strip():
         die("empty query", where="recall", code=2)
+    if args.archived:
+        recall_archived(args)
+        return
     requested_top_k = max(1, int(args.k))
     top_k = min(requested_top_k, MAX_SQLITE_VEC_K)
     vector_k_requested = max(top_k * 5, top_k)
@@ -1463,6 +1741,7 @@ def cmd_recall(args: argparse.Namespace) -> None:
     by_id = {int(r[0]): r for r in rows}
     source_metadata = _recall_source_metadata(conn, ids)
     invalidation_sources = _recall_invalidation_sources(conn, ids)
+    retired_ids = _recall_retired_ids(conn, ids)
     ranked_scores = _rank_recall_scores(ordered, source_metadata)
 
     hits: List[Dict[str, Any]] = []
@@ -1472,7 +1751,7 @@ def cmd_recall(args: argparse.Namespace) -> None:
         _, otype, title, summary, tags = by_id[oid]
         if type_filter and otype not in type_filter:
             continue
-        if oid in invalidation_sources and not args.include_invalidated:
+        if (oid in invalidation_sources or oid in retired_ids) and not args.include_invalidated:
             continue
         hit = {
             "object_id": int(oid),
@@ -1488,6 +1767,8 @@ def cmd_recall(args: argparse.Namespace) -> None:
             hit.update(source_metadata[oid])
         if oid in invalidation_sources:
             hit["invalidated_by"] = invalidation_sources[oid]
+        if oid in retired_ids:
+            hit["retired"] = True
         hits.append(hit)
         if len(hits) >= top_k:
             break
@@ -1693,7 +1974,7 @@ TYPED_TABLE_BY_OBJECT_TYPE = {
     "entity": "entities",
     "event": "events",
     "task": "tasks",
-    "generated_view": "generated_views",
+    "view": "generated_views",
     "chunk": "chunks",
     "source": "sources",
 }
@@ -1923,7 +2204,7 @@ def cmd_write_decision(args: argparse.Namespace) -> None:
             add_relation(conn, obj_id, args.relation or "relates_to", int(rel_target))
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        conn.rollback()
         raise
     json.dump({"ok": True, "object_id": obj_id, "type": "decision"}, sys.stdout)
     sys.stdout.write("\n")
@@ -2020,7 +2301,7 @@ def cmd_write_claim(args: argparse.Namespace) -> None:
             add_relation(conn, obj_id, args.relation or "about", int(rel_target))
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        conn.rollback()
         raise
     json.dump({"ok": True, "object_id": obj_id, "type": "claim"}, sys.stdout)
     sys.stdout.write("\n")
@@ -2105,7 +2386,7 @@ def cmd_write_entity(args: argparse.Namespace) -> None:
         )
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        conn.rollback()
         raise
     json.dump({"ok": True, "object_id": obj_id, "type": "entity"}, sys.stdout)
     sys.stdout.write("\n")
@@ -2160,7 +2441,7 @@ def cmd_alias_entity(args: argparse.Namespace) -> None:
         )
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        conn.rollback()
         raise
     json.dump({"ok": True, "object_id": obj_id, "changed": True}, sys.stdout)
     sys.stdout.write("\n")
@@ -2312,7 +2593,7 @@ def cmd_open_wf(args: argparse.Namespace) -> None:
         )
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        conn.rollback()
         raise
     json.dump({"ok": True, "object_id": obj_id, "wf_id": wf_id, "sequence_no": next_seq}, sys.stdout)
     sys.stdout.write("\n")
@@ -2406,7 +2687,7 @@ def cmd_wf_status(args: argparse.Namespace) -> None:
         )
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        conn.rollback()
         raise
 
     json.dump(
@@ -2517,7 +2798,7 @@ def cmd_open_run(args: argparse.Namespace) -> None:
         )
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        conn.rollback()
         raise
     json.dump({"ok": True, "object_id": obj_id, "run_id": run_id, "sequence_no": next_seq}, sys.stdout)
     sys.stdout.write("\n")
@@ -2578,7 +2859,7 @@ def cmd_close_run(args: argparse.Namespace) -> None:
         )
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        conn.rollback()
         raise
     json.dump({"ok": True, "run_id": args.run, "new_status": args.status}, sys.stdout)
     sys.stdout.write("\n")
@@ -2683,7 +2964,7 @@ def cmd_open_tranche(args: argparse.Namespace) -> None:
         )
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        conn.rollback()
         raise
 
     json.dump(
@@ -2756,7 +3037,7 @@ def cmd_update_tranche(args: argparse.Namespace) -> None:
         )
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        conn.rollback()
         raise
 
     json.dump({
@@ -2886,7 +3167,7 @@ def cmd_close_tranche(args: argparse.Namespace) -> None:
         )
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        conn.rollback()
         raise
 
     json.dump(
@@ -3012,7 +3293,7 @@ def cmd_write_review(args: argparse.Namespace) -> None:
         )
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        conn.rollback()
         raise
     json.dump({"ok": True, "object_id": obj_id, "wf": args.wf, "verdict": args.verdict}, sys.stdout)
     sys.stdout.write("\n")
@@ -3077,7 +3358,7 @@ def cmd_write_policy(args: argparse.Namespace) -> None:
         )
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        conn.rollback()
         raise
     json.dump({"ok": True, "object_id": obj_id, "policy_name": name}, sys.stdout)
     sys.stdout.write("\n")
@@ -3095,6 +3376,25 @@ def cmd_write_relation(args: argparse.Namespace) -> None:
     )
     json.dump(
         {"ok": True, "source": args.source, "relation": args.relation, "target": args.target},
+        sys.stdout,
+    )
+    sys.stdout.write("\n")
+
+
+def cmd_retract_relation(args: argparse.Namespace) -> None:
+    """Mark one typed edge retracted (never deleted): recall then stops treating
+    its target as invalidated/superseded while the edge stays as history."""
+    conn = connect(resolve_db_path())
+    cur = conn.execute(
+        """
+        UPDATE relations SET status='retracted', retracted_at=?
+        WHERE source_object_id=? AND relation=? AND target_object_id=? AND status='active'
+        """,
+        (now_utc(), int(args.source), args.relation, int(args.target)),
+    )
+    json.dump(
+        {"ok": cur.rowcount == 1, "retracted": cur.rowcount, "source": args.source,
+         "relation": args.relation, "target": args.target},
         sys.stdout,
     )
     sys.stdout.write("\n")
@@ -3371,7 +3671,7 @@ def _record_external_archive_revision(
         )
         conn.execute("COMMIT")
     except Exception:
-        conn.execute("ROLLBACK")
+        conn.rollback()
         raise
 
 
@@ -3644,6 +3944,22 @@ def _ingest_expand_paths_arg(raw_paths: Sequence[str], repo_root: Path) -> List[
     return expanded
 
 
+def _ingest_paths_arg_prefixes(raw_paths: Sequence[str], repo_root: Path) -> List[str]:
+    """Repo-relative keys of the --paths entries (already validated by the expansion)."""
+    real_root = Path(os.path.realpath(repo_root))
+    prefixes: List[str] = []
+    for raw in raw_paths:
+        p = Path(raw)
+        lexical = Path(os.path.normpath(str(p if p.is_absolute() else Path.cwd() / p)))
+        for root in (repo_root, real_root):
+            try:
+                prefixes.append(lexical.relative_to(root).as_posix())
+                break
+            except ValueError:
+                continue
+    return prefixes
+
+
 def _ingest_default_selection(repo_root: Path) -> List[Path]:
     candidates: List[Path] = []
     docs_dir = repo_root / "docs"
@@ -3823,6 +4139,22 @@ def _ingest_insert_chunk(
             ts,
         ),
     )
+    _ingest_materialize_chunk(
+        conn, obj_id, rel_posix=rel_posix, source_category=source_category, draft=draft, vec=vec, ts=ts
+    )
+    return obj_id
+
+
+def _ingest_materialize_chunk(
+    conn: sqlite3.Connection,
+    obj_id: int,
+    *,
+    rel_posix: str,
+    source_category: str,
+    draft: ChunkDraft,
+    vec: List[float],
+    ts: int,
+) -> None:
     materialize(
         conn,
         obj_id,
@@ -3836,7 +4168,54 @@ def _ingest_insert_chunk(
         ts=ts,
         precomputed_vec=vec,
     )
-    return obj_id
+
+
+def _ingest_projection_gaps(conn: sqlite3.Connection, object_id: int) -> Dict[str, bool]:
+    """Which search projections of an active chunk are absent."""
+    def absent(sql: str) -> bool:
+        return conn.execute(sql, (object_id,)).fetchone() is None
+
+    return {
+        "index_doc": absent("SELECT 1 FROM index_docs WHERE object_id=?"),
+        "fts": not _verify_fts_entry_present(conn, object_id),
+        "vector": absent("SELECT 1 FROM memory_vec WHERE rowid=?"),
+        "embedding_meta": absent("SELECT 1 FROM embedding_meta WHERE object_id=?"),
+    }
+
+
+def _ingest_needs_embedding(gaps: Dict[str, bool]) -> bool:
+    return gaps["index_doc"] or gaps["vector"] or gaps["embedding_meta"]
+
+
+def _ingest_repair_chunk_projections(
+    conn: sqlite3.Connection,
+    obj_id: int,
+    *,
+    rel_posix: str,
+    source_category: str,
+    draft: ChunkDraft,
+    gaps: Dict[str, bool],
+    vec: Optional[List[float]],
+    ts: int,
+) -> bool:
+    """Re-create the missing search rows of one active chunk; re-embed only
+    when a vector, its metadata or the index document is missing. Returns True
+    when a stale FTS entry (no index document behind it) needs an FTS rebuild."""
+    if gaps["fts"] and not gaps["index_doc"]:
+        # External-content FTS: re-add the row before any UPDATE trigger tries to delete it.
+        conn.execute(
+            """
+            INSERT INTO memory_fts(rowid, object_type, title, summary, body, tags, aliases)
+            SELECT object_id, object_type, title, summary, body, tags, aliases
+            FROM index_docs WHERE object_id=?
+            """,
+            (obj_id,),
+        )
+    if vec is not None:
+        _ingest_materialize_chunk(
+            conn, obj_id, rel_posix=rel_posix, source_category=source_category, draft=draft, vec=vec, ts=ts
+        )
+    return gaps["index_doc"] and not gaps["fts"]
 
 
 def _ingest_run_prune(
@@ -3846,8 +4225,13 @@ def _ingest_run_prune(
     external_root: Optional[Path],
     selected_source_keys: Set[str],
     dry_run: bool,
+    paths_scope: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Prune only the active ingestion namespace.
+
+    With paths_scope (an explicit --paths selection) a source is stale only
+    when its file is missing on disk and it lies under a selected entry;
+    every source outside the selection is kept as it is.
 
     A normal repo ingest never touches absolute external archive sources. An
     external archive ingest never touches repo-relative sources or a different
@@ -3862,7 +4246,15 @@ def _ingest_run_prune(
         if not _ingest_source_in_scope(path_text, repo_root, external_root):
             continue
         disk_path = Path(path_text) if Path(path_text).is_absolute() else repo_root / path_text
-        if path_text not in selected_source_keys or not disk_path.exists():
+        gone = not disk_path.exists()
+        if paths_scope is None:
+            stale = gone or path_text not in selected_source_keys
+        else:
+            stale = gone and any(
+                prefix == "." or path_text == prefix or path_text.startswith(prefix + "/")
+                for prefix in paths_scope
+            )
+        if stale:
             missing.append((int(sid), path_text))
 
     if not missing:
@@ -3917,7 +4309,7 @@ def _ingest_run_prune(
             conn.execute("COMMIT")
     except Exception:
         if not dry_run:
-            conn.execute("ROLLBACK")
+            conn.rollback()
         raise
 
     return {
@@ -3973,6 +4365,9 @@ def cmd_ingest_docs(args: argparse.Namespace) -> None:
 
     dry_run = bool(args.dry_run)
     do_prune = not args.no_prune
+    paths_scope: Optional[List[str]] = None
+    if args.paths and external_root is None:
+        paths_scope = _ingest_paths_arg_prefixes(args.paths, repo_root)
 
     git_gate: Optional[Dict[str, Any]] = None
     if external_root is None:
@@ -4020,10 +4415,12 @@ def cmd_ingest_docs(args: argparse.Namespace) -> None:
         "files_new": 0,
         "files_changed": 0,
         "files_unchanged": 0,
+        "files_archived": 0,
         "files_reclassified": 0,
         "files_pruned": 0,
         "chunks_added": 0,
         "chunks_reused": 0,
+        "chunks_repaired": 0,
         "chunks_deleted": 0,
         "chunks_deindexed_kept": 0,
         "embedding_batches": 0,
@@ -4046,6 +4443,15 @@ def cmd_ingest_docs(args: argparse.Namespace) -> None:
             "SELECT id, content_hash, source_role, source_category FROM sources WHERE path=?",
             (rel_posix,),
         ).fetchone()
+
+        if (
+            existing
+            and existing[2] == ARCHIVED_SPEC_ROLE
+            and source_role == "task_spec"
+            and existing[1] == file_hash
+        ):
+            counters["files_archived"] += 1  # prune took it out of search; an edit brings it back
+            continue
 
         if existing and (
             str(existing[2]) != source_role or str(existing[3]) != source_category
@@ -4094,19 +4500,42 @@ def cmd_ingest_docs(args: argparse.Namespace) -> None:
                         )
                     conn.execute("COMMIT")
                 except Exception:
-                    conn.execute("ROLLBACK")
+                    conn.rollback()
                     raise
                 log(
                     f"reclassified: {rel_posix} "
                     f"({existing[2]}/{existing[3]} -> {source_role}/{source_category})"
                 )
 
-        if existing and existing[1] == file_hash:
-            counters["files_unchanged"] += 1
-            log(f"unchanged: {rel_posix}")
-            continue
-
         drafts = _ingest_build_chunk_drafts(text, path.stem)
+        old_rows: Optional[Sequence[Tuple[int, int, str, str]]] = None
+        if existing:
+            old_rows = conn.execute(
+                """
+                SELECT id, object_id, content_hash, extraction_status
+                FROM chunks WHERE source_id=? ORDER BY chunk_order
+                """,
+                (int(existing[0]),),
+            ).fetchall()
+        if existing and existing[1] == file_hash:
+            # Unchanged only when the active chunks are exactly what the file
+            # produces now and each has all its search rows; otherwise the
+            # file takes the changed path below and is repaired.
+            assert old_rows is not None
+            reused, to_insert, unmatched = _ingest_diff_chunk_rows(old_rows, drafts)
+            active_rows = {row_id for row_id, _o, _h, status in old_rows if status == "parsed_structural"}
+            complete = (
+                not to_insert
+                and not any(row_id in active_rows for row_id, _obj in unmatched)
+                and not any(
+                    any(_ingest_projection_gaps(conn, obj_id).values()) for _i, _r, obj_id in reused
+                )
+            )
+            if complete:
+                counters["files_unchanged"] += 1
+                log(f"unchanged: {rel_posix}")
+                continue
+            log(f"incomplete index, repairing: {rel_posix}")
         detected_date = _ingest_detect_date(path.name)
 
         if not existing:
@@ -4147,7 +4576,7 @@ def cmd_ingest_docs(args: argparse.Namespace) -> None:
                     )
                 conn.execute("COMMIT")
             except Exception:
-                conn.execute("ROLLBACK")
+                conn.rollback()
                 raise
             counters["files_new"] += 1
             counters["chunks_added"] += len(drafts)
@@ -4156,14 +4585,15 @@ def cmd_ingest_docs(args: argparse.Namespace) -> None:
             log(f"new: {rel_posix} (+{len(drafts)} chunks)")
         else:
             source_id = int(existing[0])
-            old_rows = conn.execute(
-                """
-                SELECT id, object_id, content_hash, extraction_status
-                FROM chunks WHERE source_id=? ORDER BY chunk_order
-                """,
-                (source_id,),
-            ).fetchall()
+            assert old_rows is not None
             reused, to_insert, unmatched = _ingest_diff_chunk_rows(old_rows, drafts)
+            repair = [
+                (idx, obj_id, gaps)
+                for idx, _row_id, obj_id in reused
+                for gaps in [_ingest_projection_gaps(conn, obj_id)]
+                if any(gaps.values())
+            ]
+            repair_embed = [r for r in repair if _ingest_needs_embedding(r[2])]
 
             unmatched_classified = [
                 (row_id, obj_id, _ingest_is_chunk_referenced(conn, obj_id))
@@ -4178,11 +4608,13 @@ def cmd_ingest_docs(args: argparse.Namespace) -> None:
                         "path": rel_posix,
                         "chunks_reused": len(reused),
                         "chunks_added": len(to_insert),
+                        "chunks_repaired": len(repair),
                         "chunks_deleted": n_deleted,
                         "chunks_deindexed_kept": n_kept,
                     }
                 )
                 counters["files_changed"] += 1
+                counters["chunks_repaired"] += len(repair)
                 counters["chunks_reused"] += len(reused)
                 counters["chunks_added"] += len(to_insert)
                 counters["chunks_deleted"] += n_deleted
@@ -4194,12 +4626,15 @@ def cmd_ingest_docs(args: argparse.Namespace) -> None:
                 continue
 
             embedding_texts = [
-                _ingest_chunk_embedding_text(rel_posix, d.heading_path, d.body) for _idx, d in to_insert
+                _ingest_chunk_embedding_text(rel_posix, d.heading_path, d.body)
+                for d in [d for _idx, d in to_insert] + [drafts[idx] for idx, _o, _g in repair_embed]
             ]
             n_batches = (
                 (len(embedding_texts) + MAX_EMBED_BATCH - 1) // MAX_EMBED_BATCH if embedding_texts else 0
             )
-            vecs = call_embed_batch(embedding_texts) if embedding_texts else []
+            all_vecs = call_embed_batch(embedding_texts) if embedding_texts else []
+            vecs = all_vecs[: len(to_insert)]
+            repair_vecs = iter(all_vecs[len(to_insert) :])
             ts = now_utc()
             try:
                 conn.execute("BEGIN IMMEDIATE")
@@ -4210,6 +4645,20 @@ def cmd_ingest_docs(args: argparse.Namespace) -> None:
                     )
                 for row_id, obj_id in unmatched:
                     _ingest_delete_or_deindex_chunk(conn, row_id, obj_id)
+                need_fts_rebuild = False
+                for idx, obj_id, gaps in repair:
+                    need_fts_rebuild |= _ingest_repair_chunk_projections(
+                        conn,
+                        obj_id,
+                        rel_posix=rel_posix,
+                        source_category=source_category,
+                        draft=drafts[idx],
+                        gaps=gaps,
+                        vec=next(repair_vecs) if _ingest_needs_embedding(gaps) else None,
+                        ts=ts,
+                    )
+                if need_fts_rebuild:
+                    conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('rebuild')")
                 for (idx, draft), vec in zip(to_insert, vecs):
                     _ingest_insert_chunk(
                         conn,
@@ -4228,14 +4677,15 @@ def cmd_ingest_docs(args: argparse.Namespace) -> None:
                 )
                 conn.execute("COMMIT")
             except Exception:
-                conn.execute("ROLLBACK")
+                conn.rollback()
                 raise
             counters["files_changed"] += 1
+            counters["chunks_repaired"] += len(repair)
             counters["chunks_reused"] += len(reused)
             counters["chunks_added"] += len(to_insert)
             counters["chunks_deleted"] += n_deleted
             counters["chunks_deindexed_kept"] += n_kept
-            counters["embedded_chunks"] += len(to_insert)
+            counters["embedded_chunks"] += len(to_insert) + len(repair_embed)
             counters["embedding_batches"] += n_batches
             log(
                 f"changed: {rel_posix} (+{len(to_insert)} -{n_deleted} "
@@ -4249,6 +4699,7 @@ def cmd_ingest_docs(args: argparse.Namespace) -> None:
             external_root=external_root,
             selected_source_keys=selected_source_keys,
             dry_run=dry_run,
+            paths_scope=paths_scope,
         )
         counters["files_pruned"] = pruned["files_pruned"]
         counters["chunks_deleted"] += pruned["chunks_deleted"]
@@ -4321,8 +4772,10 @@ def _verify_fts_entry_present(conn: sqlite3.Connection, object_id: int) -> bool:
 def _verify_evidence_tombstone_ok(conn: sqlite3.Connection, object_id: int) -> bool:
     """A de-indexed chunk may stay only as genuinely referenced evidence with
     zero search projections (index_docs, FTS, vector, embedding meta)."""
-    if not _ingest_is_chunk_referenced(conn, object_id):
-        return False
+    return _ingest_is_chunk_referenced(conn, object_id) and _verify_deindexed(conn, object_id)
+
+
+def _verify_deindexed(conn: sqlite3.Connection, object_id: int) -> bool:
     projected = conn.execute(
         """
         SELECT
@@ -4528,7 +4981,14 @@ def _verify_doc_index(
         }
     source_paths = sorted(source_by_path)
     missing_sources = sorted(set(expected) - set(source_by_path))
-    source_ids = [int(row["id"]) for row in source_by_path.values()]
+    archived_sources = sorted(
+        path for path, row in source_by_path.items()
+        if external_root is None
+        and row["source_role"] == ARCHIVED_SPEC_ROLE
+        and _ingest_classify_source(path)[0] == "task_spec"
+    )
+    active_by_path = {p: row for p, row in source_by_path.items() if p not in archived_sources}
+    source_ids = [int(row["id"]) for row in active_by_path.values()]
 
     scoped_paths: Set[str] = set()
     source_role_mismatches: List[str] = []
@@ -4573,7 +5033,7 @@ def _verify_doc_index(
         expected_roles = {
             path: _ingest_classify_source(path)
             for path in expected
-            if _ingest_source_in_default_scope(path)
+            if _ingest_source_in_default_scope(path) and path not in archived_sources
         }
         source_role_mismatches = sorted(
             path
@@ -4639,6 +5099,8 @@ def _verify_doc_index(
             (int(source_by_path[path]["id"]),),
         ).fetchall()
         for (object_id,) in ignored_rows:
+            if path in archived_sources and _verify_deindexed(conn, int(object_id)):
+                continue
             if _verify_evidence_tombstone_ok(conn, int(object_id)):
                 retained_evidence_chunks.append(int(object_id))
             elif path not in invalid_evidence_tombstones:
@@ -4664,7 +5126,7 @@ def _verify_doc_index(
         "embedding_contract_mismatches": [],
     }
     if source_ids:
-        projections = _verify_active_projections(conn, source_by_path, source_ids)
+        projections = _verify_active_projections(conn, active_by_path, source_ids)
 
     failures = (
         missing_sources
@@ -4692,6 +5154,7 @@ def _verify_doc_index(
         "source_paths": source_paths,
         "missing_sources": missing_sources,
         "unexpected_sources": unexpected_sources,
+        "archived_sources": archived_sources,
         "retained_evidence_sources": retained_evidence_sources,
         "retained_evidence_chunks": retained_evidence_chunks,
         "invalid_evidence_tombstones": invalid_evidence_tombstones,
@@ -4809,7 +5272,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     # session-context
     sc = sub.add_parser("session-context", help="Print session startup context")
-    sc.add_argument("--format", choices=["text", "json"], default="text")
+    sc.add_argument("--format", choices=["text", "json"], default="text",
+                    help=f"text: digest up to {SLICE_MAX_CHARS} characters (default); json: complete dump")
     sc.set_defaults(func=cmd_session_context)
 
     # recall
@@ -4824,7 +5288,12 @@ def build_parser() -> argparse.ArgumentParser:
     rc.add_argument(
         "--include-invalidated",
         action="store_true",
-        help="include historical objects targeted by active invalidates/supersedes edges",
+        help="include replaced, retired and expired records",
+    )
+    rc.add_argument(
+        "--archived",
+        action="store_true",
+        help="word search (no API call) over the records that prune moved out of the index",
     )
     rc.set_defaults(func=cmd_recall)
 
@@ -5014,7 +5483,8 @@ def build_parser() -> argparse.ArgumentParser:
                     choices=["repo", "orchestration", "execution", "review", "memory", "git", "other"])
     wp.add_argument("--status", default="active",
                     choices=["active", "locked", "retired", "superseded"])
-    wp.add_argument("--effective-from", type=int, default=None)
+    wp.add_argument("--effective-from", type=parse_effective_from, default=None,
+                    help="Unix epoch seconds or YYYY-MM-DD (UTC midnight)")
     wp.add_argument("--source-file", required=True)
     wp.add_argument("--text", required=True)
     wp.add_argument("--retires", type=int, default=None)
@@ -5024,14 +5494,25 @@ def build_parser() -> argparse.ArgumentParser:
     wrel = sub.add_parser("write-relation", help="Insert a typed edge into relations")
     wrel.add_argument("--source", required=True)
     wrel.add_argument("--target", required=True)
-    wrel.add_argument("--relation", required=True,
-                      choices=["about", "mentions", "evidence_for", "relates_to",
-                               "parent_of", "depends_on", "blocks", "solves", "caused_by",
-                               "supersedes", "invalidates", "implements", "changes",
-                               "documents", "contradicts"])
+    wrel.add_argument("--relation", required=True, choices=RELATION_TYPES)
     wrel.add_argument("--evidence-chunk", type=int, default=None)
     wrel.add_argument("--confidence", type=float, default=1.0)
     wrel.set_defaults(func=cmd_write_relation)
+
+    rrel = sub.add_parser("retract-relation", help="Retract one typed edge (status=retracted, never deleted)")
+    rrel.add_argument("--source", required=True)
+    rrel.add_argument("--target", required=True)
+    rrel.add_argument("--relation", required=True, choices=RELATION_TYPES)
+    rrel.set_defaults(func=cmd_retract_relation)
+
+    pr = sub.add_parser(
+        "prune",
+        help="Move records past their term out of the search index (preview unless --apply; rows are kept)",
+    )
+    pr.add_argument("--apply", action="store_true", help="execute the previewed plan and compact the file")
+    pr.add_argument("--pairs", type=int, nargs="?", const=20, default=0, metavar="N",
+                    help="list the N closest pairs of live decisions/rules to check for replaced ones")
+    pr.set_defaults(func=cmd_prune)
 
     idoc = sub.add_parser(
         "ingest-docs",
@@ -5061,7 +5542,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     idoc.add_argument("--dry-run", action="store_true", help="Print the plan and exit without writing")
-    idoc.add_argument("--no-prune", action="store_true", help="Skip removing sources rows for files missing on disk")
+    idoc.add_argument("--no-prune", action="store_true", help="Skip all pruning: sources that left the corpus or whose file is missing on disk stay indexed")
     idoc.set_defaults(func=cmd_ingest_docs)
 
     vdoc = sub.add_parser(

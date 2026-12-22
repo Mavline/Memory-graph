@@ -10,7 +10,6 @@ README.md                     — this file (you're here).
 scripts/
   memgraph.py                 — internal engine used by the wrappers.
   embed.py                    — stdin text → 512-dim JSON vector (OpenAI).
-  session_context.sql         — pure-SQL boot context.
   recall_hybrid.sql           — RRF over FTS5 + sqlite-vec.
   next_wf_id.sql              — next WF-<N> sequence.
   next_run_id.sql             — next run-<NNN>_<date> sequence.
@@ -52,6 +51,7 @@ install/
 - To write durable knowledge (real events only): `memgraph/memgraph write-decision | write-claim | write-entity | write-relation`.
 - After committing a created/updated/moved/deleted managed document: `memgraph/memgraph ingest-docs`, then `memgraph/memgraph verify-doc-index`, then commit the updated `.agent/memory.db` (document index lifecycle; requires Git and a clean managed corpus).
 - To adopt an existing repo that already has documents: one-time backfill — full `ingest-docs`, `verify-doc-index` (N of N), a semantic-recall spot check, and a rerun of `ingest-docs` to prove idempotency.
+- To keep search current and the file small: `memgraph/memgraph prune` (preview), `prune --apply`, `prune --pairs`; old records stay readable through `show` and `recall --archived`.
 - To run the orchestration loop: `memgraph/memgraph next-wf`, `memgraph/memgraph open-wf`, `memgraph/memgraph wf-status`, `memgraph/memgraph write-review`, `memgraph/memgraph open-run`, `memgraph/memgraph close-run`.
 
 ## Hard invariants

@@ -1105,6 +1105,208 @@ class EndToEndLifecycleTests(unittest.TestCase):
         self.assertEqual(payload["dirty_managed_paths"], ["docs/knowledge/auth.md"])
         self.assertNotIn("docs/knowledge/auth.md", payload["unexpected_sources"])
 
+    # --- WF-245: unchanged means complete; --paths keeps sources outside the selection ---
+
+    THREE = "# Top\n\nIntro.\n\n## One\n\nAlpha text.\n\n## Two\n\nBeta text.\n"
+
+    def _setup_three(self) -> list:
+        _git(self.repo, "init", "-q")
+        self._write("docs/knowledge/three.md", self.THREE)
+        self._commit_all()
+        self._run_cli("ingest-docs")
+        return [
+            int(r[0])
+            for r in self._db().execute(
+                "SELECT object_id FROM chunks ORDER BY chunk_order"
+            ).fetchall()
+        ]
+
+    def _embedded_texts(self) -> int:
+        return sum(len(call.args[0]) for call in self.embed.call_args_list)
+
+    def _assert_rerun_adds_nothing(self) -> None:
+        self.embed.reset_mock()
+        rerun = self._run_cli("ingest-docs")
+        self.assertEqual(rerun["files_unchanged"], 1)
+        for key in ("files_changed", "chunks_added", "chunks_repaired", "embedded_chunks"):
+            self.assertEqual(rerun[key], 0, key)
+        self.assertEqual(self.embed.call_count, 0)
+        self.assertEqual(
+            self._db().execute("SELECT COUNT(*) FROM chunks").fetchone()[0],
+            self._chunk_total,
+        )
+
+    def test_fully_lost_index_with_pinned_tombstone_is_repaired(self) -> None:
+        _git(self.repo, "init", "-q")
+        self._write("docs/knowledge/one.md", "# One\n\nSingle chunk text.\n")
+        self._commit_all()
+        self._run_cli("ingest-docs")
+        db = self._db()
+        old = int(db.execute("SELECT object_id FROM chunks").fetchone()[0])
+        db.execute(
+            "INSERT INTO relations(source_object_id, relation, target_object_id, created_at)"
+            " VALUES (?, 'mentions', ?, 1)",
+            (old, old),
+        )
+        # The WF-57 shape: only a pinned tombstone is left, the hash still matches.
+        db.execute("UPDATE chunks SET extraction_status='ignored' WHERE object_id=?", (old,))
+        db.execute("DELETE FROM index_docs WHERE object_id=?", (old,))
+        db.execute("DELETE FROM memory_vec WHERE rowid=?", (old,))
+        db.execute("DELETE FROM embedding_meta WHERE object_id=?", (old,))
+        db.commit()
+        broken, code = self._run_cli_expect_exit("verify-doc-index")
+        self.assertEqual(code, 1)
+        self.assertEqual(broken["sources_without_active_chunks"], ["docs/knowledge/one.md"])
+
+        self.embed.reset_mock()
+        repair = self._run_cli("ingest-docs")
+        verify = self._run_cli("verify-doc-index")
+
+        self.assertEqual(repair["files_changed"], 1)
+        self.assertEqual(repair["chunks_added"], 1)
+        self.assertEqual(self._embedded_texts(), 1)
+        self.assertTrue(verify["ok"])
+        self.assertEqual(verify["retained_evidence_chunks"], [old])
+        row = db.execute(
+            "SELECT extraction_status FROM chunks WHERE object_id=?", (old,)
+        ).fetchone()
+        self.assertEqual(row[0], "ignored")
+        self.assertEqual(
+            db.execute("SELECT COUNT(*) FROM relations WHERE source_object_id=?", (old,)).fetchone()[0], 1
+        )
+        self._chunk_total = db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        self._assert_rerun_adds_nothing()
+
+    def test_missing_chunk_is_inserted_and_complete_chunks_are_reused(self) -> None:
+        ids = self._setup_three()
+        db = self._db()
+        db.execute("DELETE FROM index_docs WHERE object_id=?", (ids[1],))
+        db.execute("DELETE FROM memory_vec WHERE rowid=?", (ids[1],))
+        db.execute("DELETE FROM chunks WHERE object_id=?", (ids[1],))
+        db.execute("DELETE FROM objects WHERE id=?", (ids[1],))
+        db.commit()
+
+        self.embed.reset_mock()
+        repair = self._run_cli("ingest-docs")
+
+        self.assertEqual(repair["chunks_added"], 1)
+        self.assertEqual(repair["chunks_reused"], len(ids) - 1)
+        self.assertEqual(self._embedded_texts(), 1)
+        self.assertTrue(self._run_cli("verify-doc-index")["ok"])
+        self._chunk_total = len(ids)
+        self._assert_rerun_adds_nothing()
+
+    def test_active_chunk_without_vector_is_reembedded_alone(self) -> None:
+        ids = self._setup_three()
+        db = self._db()
+        db.execute("DELETE FROM memory_vec WHERE rowid=?", (ids[2],))
+        db.execute("DELETE FROM embedding_meta WHERE object_id=?", (ids[2],))
+        db.commit()
+        _, code = self._run_cli_expect_exit("verify-doc-index")
+        self.assertEqual(code, 1)
+
+        self.embed.reset_mock()
+        repair = self._run_cli("ingest-docs")
+
+        self.assertEqual(repair["chunks_repaired"], 1)
+        self.assertEqual(repair["chunks_added"], 0)
+        self.assertEqual(self._embedded_texts(), 1)
+        self.assertTrue(self._run_cli("verify-doc-index")["ok"])
+        self._chunk_total = len(ids)
+        self._assert_rerun_adds_nothing()
+
+    def test_active_chunk_without_fulltext_row_is_repaired_without_embedding(self) -> None:
+        ids = self._setup_three()
+        db = self._db()
+        db.execute(
+            "INSERT INTO memory_fts(memory_fts, rowid, object_type, title, summary, body, tags, aliases)"
+            " SELECT 'delete', object_id, object_type, title, summary, body, tags, aliases"
+            " FROM index_docs WHERE object_id=?",
+            (ids[1],),
+        )
+        db.commit()
+        _, code = self._run_cli_expect_exit("verify-doc-index")
+        self.assertEqual(code, 1)
+
+        self.embed.reset_mock()
+        repair = self._run_cli("ingest-docs")
+
+        self.assertEqual(repair["chunks_repaired"], 1)
+        self.assertEqual(self.embed.call_count, 0)
+        self.assertTrue(self._run_cli("verify-doc-index")["ok"])
+        hit = db.execute(
+            "SELECT rowid FROM memory_fts WHERE memory_fts MATCH 'Alpha'"
+        ).fetchall()
+        self.assertIn((ids[1],), hit)
+        self._chunk_total = len(ids)
+        self._assert_rerun_adds_nothing()
+
+    def test_active_chunk_without_index_document_is_repaired(self) -> None:
+        ids = self._setup_three()
+        db = self._db()
+        db.execute("DELETE FROM index_docs WHERE object_id=?", (ids[0],))
+        db.execute("DELETE FROM memory_vec WHERE rowid=?", (ids[0],))
+        db.execute("DELETE FROM embedding_meta WHERE object_id=?", (ids[0],))
+        db.commit()
+
+        self.embed.reset_mock()
+        repair = self._run_cli("ingest-docs")
+
+        self.assertEqual(repair["chunks_repaired"], 1)
+        self.assertEqual(self._embedded_texts(), 1)
+        self.assertTrue(self._run_cli("verify-doc-index")["ok"])
+        self._chunk_total = len(ids)
+        self._assert_rerun_adds_nothing()
+
+    def _setup_three_docs(self) -> None:
+        _git(self.repo, "init", "-q")
+        for name in ("a", "b", "c"):
+            self._write(f"docs/knowledge/{name}.md", f"# {name}\n\nText {name}.\n")
+        self._commit_all()
+        self._run_cli("ingest-docs")
+
+    def test_paths_keeps_sources_outside_the_selection(self) -> None:
+        self._setup_three_docs()
+        _git(self.repo, "rm", "-q", "docs/knowledge/c.md")
+        self._commit_all("remove c")
+        db = self._db()
+        db.execute(
+            "INSERT INTO sources(path, source_role, source_category, content_hash, imported_at)"
+            " VALUES ('README.md', 'strategic_doc', 'project_doc', 'x', 1)"
+        )
+        db.commit()
+        before = set(self._sources())
+
+        one = self._run_cli("ingest-docs", "--paths", str(self.repo / "docs/knowledge/a.md"))
+
+        self.assertEqual(one["files_pruned"], 0)
+        self.assertEqual(set(self._sources()), before)
+
+        by_dir = self._run_cli("ingest-docs", "--paths", str(self.repo / "docs/knowledge"))
+
+        self.assertEqual(by_dir["files_pruned"], 1)
+        self.assertEqual(
+            set(self._sources()), before - {"docs/knowledge/c.md"}
+        )
+
+    def test_full_ingest_still_prunes_deleted_and_out_of_scope_sources(self) -> None:
+        self._setup_three_docs()
+        _git(self.repo, "rm", "-q", "docs/knowledge/c.md")
+        self._commit_all("remove c")
+        db = self._db()
+        db.execute(
+            "INSERT INTO sources(path, source_role, source_category, content_hash, imported_at)"
+            " VALUES ('README.md', 'strategic_doc', 'project_doc', 'x', 1)"
+        )
+        db.commit()
+
+        full = self._run_cli("ingest-docs")
+
+        self.assertEqual(full["files_pruned"], 2)
+        self.assertEqual(
+            set(self._sources()), {"docs/knowledge/a.md", "docs/knowledge/b.md"}
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

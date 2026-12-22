@@ -1,13 +1,15 @@
 # Memory Graph
 
-Portable repo-local memory kit for Claude, Codex, macOS/Linux, and Windows.
+Portable repo-local memory kit for Claude, Codex, Gemini (Antigravity),
+macOS/Linux, and Windows.
 
 The kit stores durable project memory in `.agent/memory.db` (SQLite + FTS5 +
 sqlite-vec) and exposes it through the `memgraph/` wrapper. The wrapper supports
 startup context, hybrid recall, document/archive ingestion (`ingest-docs`),
 index verification (`verify-doc-index`), and typed
 write helpers for decisions, claims, workflow tasks, runs, policies, review
-gates, entities, and relations.
+gates, entities, and relations. `prune` keeps search current: old process records
+leave the index but stay in the database.
 
 ## Contents
 

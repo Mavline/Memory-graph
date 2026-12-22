@@ -56,7 +56,14 @@ Linked two existing objects (supersedes, implements, caused_by, depends_on, …)
    → write-relation
 ```
 
-Write cadence: do not batch writes. Each write is cheap, durable, and adds to later recall. Batching loses the temporal ordering in `orchestration_events`.
+Write cadence: write at the moment the fact appears, not in a closing batch. The test for every record: which future session breaks without it? A command that exited 0, a file that was read, a re-check that changed nothing is not a record; the WF status and the commit already carry it.
+
+```
+session-context prints a Maintenance line
+   → prune, then prune --apply, then prune --pairs; commit .agent/memory.db
+A new decision replaces an earlier one
+   → write-decision --relation supersedes --relates-to <old id>, in the same command
+```
 
 ## Anti-patterns
 
