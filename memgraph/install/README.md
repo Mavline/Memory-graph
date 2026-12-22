@@ -131,8 +131,9 @@ instructions by default, Antigravity 24,000 bytes per file; keep it under 20 KB.
 
 Copy the canonical `memgraph/` over the project's copy, keeping its `venv/` and
 `vendor/`. If the project changed the engine, merge instead of overwriting
-(`git merge-file <project> <old canon> <new canon>`), and bring a generic fix
-back to the canon. Then run the tests, `session-context` and `verify-doc-index`.
+(`git merge-file <project> <old canon> <new canon>`). Nothing from a project copy
+goes back to the canon. Then run the tests, `session-context` and
+`verify-doc-index`.
 
 ## 6. Verify  (through the wrapper — never scripts/*.py directly)
 

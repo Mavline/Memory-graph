@@ -39,9 +39,8 @@ Before non-trivial work:
 
 ## Kit Changes
 
-- Projects carry copies of `memgraph/` and take updates from this repository. A
-  generic fix made in a project copy comes back here; project-specific corpus or
-  settings stay in that project.
+- This repository is only a source: projects take the kit and its rules from here.
+  Nothing comes back from a project: no code, no fix, no rule.
 - Engine behavior, `memgraph/SKILL.md`, and the doctrine change together.
 - `session-context` stays read-only, makes no API call, and fits
   `SLICE_MAX_CHARS`; `prune` never deletes a typed row. Try a change to either on
