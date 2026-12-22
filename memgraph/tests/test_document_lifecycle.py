@@ -456,9 +456,16 @@ class EndToEndLifecycleTests(unittest.TestCase):
             MEMGRAPH, "call_embed_batch", side_effect=_fake_embed_batch
         ).start()
         self.addCleanup(mock.patch.stopall)
-        mock.patch.object(MEMGRAPH, "connect", side_effect=_test_connect).start()
+        mock.patch.object(MEMGRAPH, "connect", side_effect=self._connect).start()
 
         self._create_db()
+
+    def _connect(self, *args: Any, **kwargs: Any) -> sqlite3.Connection:
+        # A command leaves its connection to process exit; Windows cannot delete
+        # the temp repo while the file is open.
+        conn = _test_connect(*args, **kwargs)
+        self.addCleanup(conn.close)
+        return conn
 
     def _create_db(self) -> None:
         schema_sql = SCHEMA.read_text(encoding="utf-8")
@@ -790,15 +797,28 @@ class EndToEndLifecycleTests(unittest.TestCase):
         self.assertNotIn(".agent/tasks/WF-9/spec.md", self._sources())
         self.assertIn("AGENTS.md", self._sources())
 
-    def _symlink_at(self, link: Path, target: str) -> None:
+    def _symlink_at(
+        self, link: Path, target: str, *, target_is_directory: bool = False
+    ) -> None:
         link.parent.mkdir(parents=True, exist_ok=True)
         try:
-            os.symlink(target, link)
+            os.symlink(
+                os.path.normpath(target),
+                link,
+                target_is_directory=target_is_directory,
+            )
         except OSError as exc:  # e.g. Windows without symlink privilege
-            self.skipTest(f"cannot create symlinks here: {exc}")
+            if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                self.skipTest(f"cannot create symlinks here: {exc}")
+            raise
+        self.assertTrue(link.exists(), f"symlink fixture is broken: {link} -> {target}")
 
-    def _symlink(self, rel: str, target: str) -> None:
-        self._symlink_at(self.repo / rel, target)
+    def _symlink(
+        self, rel: str, target: str, *, target_is_directory: bool = False
+    ) -> None:
+        self._symlink_at(
+            self.repo / rel, target, target_is_directory=target_is_directory
+        )
 
     def test_ignored_symlink_to_untracked_target_is_not_indexed(self) -> None:
         # An ignored symlink must not smuggle its (uncommitted) target into the
@@ -858,7 +878,7 @@ class EndToEndLifecycleTests(unittest.TestCase):
         self._write("docs/spec.md", "# Spec\n\nBody.\n")
         self._commit_all()
         self._write("private/x.md", "# Leak\n\nSecret.\n")
-        self._symlink("docs/knowledge", "../private")
+        self._symlink("docs/knowledge", "../private", target_is_directory=True)
 
         ingest = self._run_cli("ingest-docs")
         verify = self._run_cli("verify-doc-index")
