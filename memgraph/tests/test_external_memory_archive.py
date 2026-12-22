@@ -83,7 +83,10 @@ class ExternalMemoryArchiveSelectionTests(unittest.TestCase):
             try:
                 os.symlink("private.md", root / "leak.md")
             except OSError as exc:
-                self.skipTest(f"cannot create symlinks here: {exc}")
+                if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                    self.skipTest(f"cannot create symlinks here: {exc}")
+                raise
+            self.assertTrue((root / "leak.md").exists())
             subprocess.run(["git", "add", "leak.md"], cwd=root, check=True)
             subprocess.run(
                 [
@@ -252,7 +255,9 @@ class SourceLinkRecallTests(unittest.TestCase):
 
 
 class DocumentIndexVerificationTests(unittest.TestCase):
-    def _connection(self) -> sqlite3.Connection:
+    def _connection(
+        self, source_path: str = "/tmp/codex-memory/MEMORY.md"
+    ) -> sqlite3.Connection:
         conn = sqlite3.connect(":memory:")
         conn.executescript(
             """
@@ -294,7 +299,6 @@ class DocumentIndexVerificationTests(unittest.TestCase):
             INSERT INTO memory_fts(rowid, title) VALUES (42, 'Memory');
             """
         )
-        source_path = "/tmp/codex-memory/MEMORY.md"
         heading_path = "Memory"
         body = "alpha"
         chunk_hash = MEMGRAPH.sha256_text(f"{heading_path}\n{body}")
@@ -361,14 +365,17 @@ class DocumentIndexVerificationTests(unittest.TestCase):
         self.assertEqual(result["embedding_hash_mismatches"], [42])
 
     def test_verify_external_scope_rejects_wrong_role_and_stale_source(self) -> None:
-        conn = self._connection()
+        external_root = (Path(tempfile.gettempdir()) / "codex-memory").resolve()
+        source_path = str(external_root / "MEMORY.md")
+        stale_path = str(external_root / "stale.md")
+        conn = self._connection(source_path)
         self.addCleanup(conn.close)
         conn.execute("UPDATE sources SET source_role='evidence' WHERE id=1")
         conn.execute(
             "INSERT INTO sources VALUES (?, ?, ?, ?, ?, ?)",
             (
                 2,
-                "/tmp/codex-memory/stale.md",
+                stale_path,
                 "external_memory_archive",
                 "other",
                 "stale-hash",
@@ -378,15 +385,15 @@ class DocumentIndexVerificationTests(unittest.TestCase):
 
         result = MEMGRAPH._verify_doc_index(
             conn,
-            ["/tmp/codex-memory/MEMORY.md"],
-            external_root=Path("/tmp/codex-memory"),
+            [source_path],
+            external_root=external_root,
         )
 
         self.assertFalse(result["ok"])
         self.assertEqual(
-            result["source_role_mismatches"], ["/tmp/codex-memory/MEMORY.md"]
+            result["source_role_mismatches"], [source_path]
         )
-        self.assertEqual(result["unexpected_sources"], ["/tmp/codex-memory/stale.md"])
+        self.assertEqual(result["unexpected_sources"], [stale_path])
 
     def test_verify_default_repo_scope_rejects_stale_managed_source(self) -> None:
         conn = self._connection()
