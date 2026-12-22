@@ -310,8 +310,9 @@ Before non-trivial work:
    run `memgraph/memgraph session-context` (Windows: `powershell.exe -NoProfile
    -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context`). It is a
    digest of up to 6,000 characters, not the whole memory.
-3. `memgraph recall "<topic>"` on the task at hand; `memgraph show <id>` for a
-   record you rely on.
+3. `memgraph recall "<topic>"` on the task at hand, and again before each new
+   phase of work, not before every step; `memgraph show <id>` for a record you
+   rely on.
 4. Read the source documents the task touches, in source-hierarchy order.
 5. Classify the lane, branch, worktree, open task/run records, dirty files, owned
    files, forbidden files, and the next safe action.
@@ -349,17 +350,20 @@ record: which future session breaks without it? Record:
 - run open/resume/close, every `wf-status` transition, and a handoff with the next
   executable step before stopping, self-review or closeout.
 
-Do not record a command that merely passed, a file that was read, or a re-check
-that changed nothing. A turn that produced a finding, a verdict or a pivot and
-recorded nothing is incomplete; saving all writes for the end is a violation.
-`recall` is semantic plus keyword: query by meaning, and never treat a keyword miss
-as proof that nothing was recorded.
+Memory keeps outcomes, not the process: do not record reads, tool calls, commands
+that merely passed, Git and browser actions, the memory writes themselves, or a
+re-check that changed nothing. An ordinary task from the owner is not a policy;
+write one only for an explicitly standing rule. A turn that produced a finding, a
+verdict or a pivot and recorded nothing is incomplete; saving all writes for the
+end is a violation. `recall` is semantic plus keyword: query by meaning, and never
+treat a keyword miss as proof that nothing was recorded.
 
 **Keep it current.** When the startup slice prints `Maintenance:`, and at least
 monthly: `memgraph prune`, `prune --apply`, then `prune --pairs`; close replaced
-agent records with a `supersedes` edge and commit `.agent/memory.db`. An owner
-order is closed only by the owner's newer words: take such pairs, and unclear
-ones, to the owner. Old process records leave search but stay in the DB
+agent records with a `supersedes` edge, commit `.agent/memory.db`, and pack the
+history with `git gc --prune=never`: every commit stores the whole DB file. An
+owner order is closed only by the owner's newer words: take such pairs, and
+unclear ones, to the owner. Old process records leave search but stay in the DB
 (`recall --archived`).
 
 **Documents index.** Every create, update, move or delete of a managed document
@@ -375,10 +379,10 @@ snapshot or raw-output files there.
 ## Documents
 
 Do not create sidecar planning, note, scratch, status, evidence, blocker or
-analysis files; consolidate or delete one before commit. Durable product decisions go to `docs/spec.md`, the single clean
-current map. A separate strategic document needs the user's explicit approval, is
-linked from `docs/spec.md` with a one-line reason, and is used once it exists.
-Never delete or overwrite a past finding there: mark it `[SUPERSEDED <UTC date>:
+analysis files; consolidate or delete one before commit. Durable product decisions
+go to `docs/spec.md`, the single clean current map. A separate strategic document
+needs the user's explicit approval, is linked from `docs/spec.md` with a one-line
+reason, and is used once it exists. Never delete or overwrite a past finding there: mark it `[SUPERSEDED <UTC date>:
 why]`, send the displaced reasoning to memory, add a dated line to the revision
 log. A plan document is updated the same turn a node is resolved.
 
@@ -438,8 +442,8 @@ never derived from numeric DB ids. The project may define prefix semantics.
 ## Finish The Loop
 
 A cycle ends only on a real blocker or on completion of the declared block:
-verified, reviewed, recorded, superseded clutter removed, committed, pushed. Do not stop after a role stage, a
-command or a micro-step. Real blockers: missing product decision, missing secret,
+verified, reviewed, recorded, superseded clutter removed, committed, pushed. Do
+not stop after a role stage, a command or a micro-step. Real blockers: missing product decision, missing secret,
 destructive or out-of-scope approval, unresolved source conflict, missing runtime
 role, unprovable high-risk boundary.
 
