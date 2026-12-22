@@ -228,8 +228,8 @@ markdown/json файлов, никаких параллельных «памят
   что есть действующая ссылка.
 - **По смыслу.** Новое решение отменяет старое. Связь `supersedes` пишется сразу,
   той же командой, что и новое решение. Пропущенные замены раз в месяц находит
-  `memgraph prune --pairs`: агент закрывает очевидные пары, спорные решает
-  владелец.
+  `memgraph prune --pairs`: агент закрывает очевидные пары своих записей, а
+  распоряжения владельца и спорные пары решает владелец.
 
 Стартовый срез сам печатает строку `Maintenance:`, когда чистка назрела. GitHub не
 принимает файлы больше 100 МиБ, поэтому пропускать её нельзя.
@@ -357,8 +357,9 @@ as proof that nothing was recorded.
 
 **Keep it current.** When the startup slice prints `Maintenance:`, and at least
 monthly: `memgraph prune`, `prune --apply`, then `prune --pairs`; close replaced
-records with a `supersedes` edge, take unclear pairs to the owner, commit
-`.agent/memory.db`. Old process records leave search but stay in the DB
+agent records with a `supersedes` edge and commit `.agent/memory.db`. An owner
+order is closed only by the owner's newer words: take such pairs, and unclear
+ones, to the owner. Old process records leave search but stay in the DB
 (`recall --archived`).
 
 **Documents index.** Every create, update, move or delete of a managed document

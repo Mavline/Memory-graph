@@ -347,7 +347,8 @@ decisions, rules and policies. Where the newer record replaced the older one,
 write `write-relation --source <newer> --relation supersedes --target <older>`.
 Where a record is simply void, write the reason and close it in one step:
 `write-claim --type status --statement "#<id> no longer applies: <why>"
---relation invalidates --relates-to <id>`. Unclear pairs go to the owner.
+--relation invalidates --relates-to <id>`. An owner order is closed only by the
+owner's newer words: such pairs, and unclear ones, go to the owner.
 
 When: the startup digest prints a `Maintenance:` line once 200 records are past
 their term or the file passes 50 MiB (GitHub refuses files over 100 MiB). Run
