@@ -1418,9 +1418,28 @@ _OWNER_WORDS = (
 )
 
 
+# How agents phrase a step log ("Observed result ... Next safe action ...").
+_STEP_LOG_WORDS = (
+    "%next action%", "%next safe action%", "%intended action%", "%observed result%",
+    "%verified state%", "%lifecycle result%", "%lifecycle checkpoint%", "%atomic lifecycle%",
+    "%ледующее действие%", "%ледующее безопасное действие%", "%аблюдаемый результат%",
+    "%роверенное состояние%", "%амеченное действие%",
+)
+# meta key: in this project facts and observations are the knowledge itself (a
+# person's record, a machine's behaviour), so by age only step logs leave search.
+KEEP_KNOWLEDGE_KEY = "prune_keep_knowledge"
+
+
+def keeps_knowledge(conn: sqlite3.Connection) -> bool:
+    row = conn.execute("SELECT value FROM meta WHERE key=?", (KEEP_KNOWLEDGE_KEY,)).fetchone()
+    return bool(row) and row[0] == "on"
+
+
 def prune_candidates(conn: sqlite3.Connection) -> Dict[str, List[int]]:
     """Object ids that are still in search but past their term, by category."""
     now = now_utc()
+    log_only = ("observation", "fact") if keeps_knowledge(conn) else ()
+    step_log = " AND (" + " OR ".join(["c.statement LIKE ?"] * len(_STEP_LOG_WORDS)) + ")"
     owner = " OR ".join(["c.statement LIKE ?"] * len(_OWNER_WORDS))
     plan: Dict[str, List[int]] = {}
 
@@ -1434,11 +1453,13 @@ def prune_candidates(conn: sqlite3.Connection) -> Dict[str, List[int]]:
         ]
 
     for claim_type, days in PRUNE_CLAIM_DAYS.items():
+        only_log = claim_type in log_only
         collect(
-            f"claim:{claim_type} older than {days}d",
+            f"claim:{claim_type} older than {days}d" + (", step log only" if only_log else ""),
             f"""
             SELECT c.object_id FROM claims c
             WHERE c.claim_type = ? AND c.recorded_at < ? AND NOT ({owner})
+              {step_log if only_log else ""}
               AND NOT EXISTS (
                 SELECT 1 FROM relations r WHERE r.status = 'active'
                   AND r.source_object_id = c.object_id)
@@ -1446,7 +1467,7 @@ def prune_candidates(conn: sqlite3.Connection) -> Dict[str, List[int]]:
                 SELECT 1 FROM relations r WHERE r.status = 'active'
                   AND r.target_object_id = c.object_id)
             """,
-            [claim_type, now - days * 86400, *_OWNER_WORDS],
+            [claim_type, now - days * 86400, *_OWNER_WORDS, *(_STEP_LOG_WORDS if only_log else ())],
         )
     cutoff = now - PRUNE_PROCESS_DAYS * 86400
     open_task = f"""
@@ -1554,10 +1575,15 @@ def cmd_prune(args: argparse.Namespace) -> None:
                   ensure_ascii=False, indent=1)
         sys.stdout.write("\n")
         return
+    if args.keep_knowledge:
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                     (KEEP_KNOWLEDGE_KEY, args.keep_knowledge))
+        conn.commit()
     plan = prune_candidates(conn)
     result: Dict[str, Any] = {
         "ok": True,
         "applied": False,
+        "keep_knowledge": keeps_knowledge(conn),
         "leaving_search": {name: len(ids) for name, ids in plan.items()},
         "total": sum(len(ids) for ids in plan.values()),
         "in_search_before": conn.execute("SELECT COUNT(*) FROM index_docs").fetchone()[0],
@@ -1586,6 +1612,19 @@ def cmd_prune(args: argparse.Namespace) -> None:
         result["size_mib_after"] = round(db_path.stat().st_size / 1048576, 1)
     json.dump(result, sys.stdout, ensure_ascii=False)
     sys.stdout.write("\n")
+
+
+def archived_fact_matches(conn: sqlite3.Connection, query: str) -> int:
+    """Archived facts holding most of the query words: what recall no longer shows."""
+    words = {w for w in re.findall(r"\w+", query.casefold()) if len(w) > 2}
+    if not words:
+        return 0
+    rows = conn.execute(
+        "SELECT statement FROM claims WHERE claim_type='fact' AND status='archived'")
+    return sum(
+        sum(word in folded for word in words) * 3 >= len(words) * 2
+        for folded in (str(row[0]).casefold() for row in rows)
+    )
 
 
 def recall_archived(args: argparse.Namespace) -> None:
@@ -1773,18 +1812,18 @@ def cmd_recall(args: argparse.Namespace) -> None:
         if len(hits) >= top_k:
             break
 
-    json.dump(
-        {
-            "ok": True,
-            "query": query,
-            "vector_leg": vec_enabled,
-            "top_k": top_k,
-            "count": len(hits),
-            "hits": hits,
-        },
-        sys.stdout,
-        ensure_ascii=False,
-    )
+    output = {
+        "ok": True,
+        "query": query,
+        "vector_leg": vec_enabled,
+        "top_k": top_k,
+        "count": len(hits),
+        "hits": hits,
+    }
+    archived = archived_fact_matches(conn, query)
+    if archived:
+        output["archived_facts"] = f"{archived} older facts also match: recall --archived"
+    json.dump(output, sys.stdout, ensure_ascii=False)
     sys.stdout.write("\n")
 
 
@@ -5512,6 +5551,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--apply", action="store_true", help="execute the previewed plan and compact the file")
     pr.add_argument("--pairs", type=int, nargs="?", const=20, default=0, metavar="N",
                     help="list the N closest pairs of live decisions/rules to check for replaced ones")
+    pr.add_argument("--keep-knowledge", choices=["on", "off"],
+                    help="store in this DB: facts and observations leave by age only when they are step logs")
     pr.set_defaults(func=cmd_prune)
 
     idoc = sub.add_parser(

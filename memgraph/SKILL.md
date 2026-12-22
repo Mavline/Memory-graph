@@ -338,8 +338,14 @@ Never by age: rules, gotchas, risks, requirements, constraints, assumptions,
 decisions, policies, any claim with an active relation, any claim quoting the
 owner. Nothing is deleted: the row stays, `show` and `timeline` still print it,
 `recall --archived` finds it. If an archived fact is needed again, verify it and
-write it anew. An archived task spec returns to search when its file changes;
+write it anew; a normal `recall` says how many archived facts also match. An
+archived task spec returns to search when its file changes;
 `verify-doc-index` lists it in `archived_sources`.
+
+Where facts and observations are the knowledge itself (a person's record, how a
+machine behaves), run `memgraph prune --keep-knowledge on` once: the choice is
+stored in the DB, and by age only step logs ("observed result", "next safe
+action") leave search there.
 
 **By meaning** — a decision or rule replaced by a later one. Age cannot tell, so
 this is a judgement: `memgraph prune --pairs [N]` lists the closest pairs of live

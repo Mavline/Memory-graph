@@ -129,6 +129,26 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         found = self._run_cli("recall", "ДАТЧИК наблюдение", "--archived")
         self.assertEqual([h["object_id"] for h in found["hits"]], gone[:1])
 
+    def test_knowledge_project_loses_only_step_logs(self) -> None:
+        log = [self._claim("fact", "Observed result: push done. Next safe action: verify", 200),
+               self._claim("observation", "Наблюдаемый результат: готово. Следующее действие: пуш", 60),
+               self._claim("status", "queue", 60)]
+        kept = [self._claim("fact", "Камера робота отдаёт застывшие координаты", 400),
+                self._claim("observation", "Павел вёл наружную рекламу 1999-2005", 400)]
+
+        self.assertEqual(self._run_cli("prune")["total"], 5)
+        self.assertEqual(self._run_cli("prune", "--keep-knowledge", "on")["total"], 3)
+        self.assertTrue(self._run_cli("prune", "--apply")["keep_knowledge"])
+        self.assertFalse(any(self._in_search(oid) for oid in log))
+        self.assertTrue(all(self._in_search(oid) for oid in kept))
+        self.assertEqual(self._run_cli("prune", "--keep-knowledge", "off")["total"], 2)
+
+    def test_recall_points_to_matching_archived_facts(self) -> None:
+        self._claim("fact", "Датчик давления установлен на входе", 200)
+        self._run_cli("prune", "--apply")
+        self.assertEqual(MEMGRAPH.archived_fact_matches(self.db, "датчик давления"), 1)
+        self.assertEqual(MEMGRAPH.archived_fact_matches(self.db, "совсем другая тема"), 0)
+
     def test_failed_prune_changes_nothing(self) -> None:
         oid = self._claim("observation", "old", 60)
         with self.assertRaises(sqlite3.OperationalError):
