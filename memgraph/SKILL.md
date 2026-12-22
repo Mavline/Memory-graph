@@ -325,27 +325,28 @@ Filters:
 Records go stale in two ways, and each has its own tool.
 
 **By age** — process traces nobody needs in search any more. `memgraph prune`
-previews, `memgraph prune --apply` executes and compacts the file:
+previews; read its samples, and only if none of them is knowledge run
+`memgraph prune --apply`, which executes and compacts the file:
 
 | Leaves search | After |
 |---|---|
-| `claim` observation, status | 30 days |
-| `claim` fact | 90 days |
+| `claim` status | 30 days |
+| `claim` observation, only a step log ("observed result", "next safe action") | 30 days |
+| `claim` fact, only a step log | 90 days |
 | `orchestration_event`, `review_gate` (unless their WF is still open) | 30 days |
 | chunks of `.agent/tasks/**/spec.md` whose file did not change | 30 days |
 
 Never by age: rules, gotchas, risks, requirements, constraints, assumptions,
 decisions, policies, any claim with an active relation, any claim quoting the
 owner. Nothing is deleted: the row stays, `show` and `timeline` still print it,
-`recall --archived` finds it. If an archived fact is needed again, verify it and
-write it anew; a normal `recall` says how many archived facts also match. An
-archived task spec returns to search when its file changes;
-`verify-doc-index` lists it in `archived_sources`.
+`recall --archived` finds it, and a normal `recall` says how many archived facts
+also match. `memgraph prune --restore <id> …` returns archived claims to search for
+good: age no longer takes them. An archived task spec returns to search when its
+file changes; `verify-doc-index` lists it in `archived_sources`.
 
-Where facts and observations are the knowledge itself (a person's record, how a
-machine behaves), run `memgraph prune --keep-knowledge on` once: the choice is
-stored in the DB, and by age only step logs ("observed result", "next safe
-action") leave search there.
+`memgraph prune --keep-knowledge off` (stored in the DB) lets every aged fact and
+observation leave, not only step logs. Age does not tell knowledge from a trace:
+use it only after reading what would leave.
 
 **By meaning** — a decision or rule replaced by a later one. Age cannot tell, so
 this is a judgement: `memgraph prune --pairs [N]` lists the closest pairs of live

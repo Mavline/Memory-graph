@@ -220,12 +220,14 @@ markdown/json файлов, никаких параллельных «памят
 Запись стареет двумя путями, и у каждого своё средство:
 
 - **По времени.** Следы процесса через месяц только мешают поиску. `memgraph prune`
-  показывает, а `memgraph prune --apply` убирает из поискового индекса наблюдения
-  и статусы старше 30 дней, факты старше 90 дней, события, вердикты и неизменные
-  спецификации задач старше 30 дней. Из базы ничего не удаляется: запись видна
-  через `show` и `recall --archived`. По возрасту никогда не уходят распоряжения
-  владельца, решения, правила, риски, ловушки, требования, ограничения и всё, на
-  что есть действующая ссылка.
+  показывает, а `memgraph prune --apply` убирает из поискового индекса статусы,
+  события, вердикты и неизменные спецификации задач старше 30 дней, а из
+  наблюдений (30 дней) и фактов (90 дней) — только журнал шагов. Возраст не
+  отличает знание от следа работы, поэтому образцы из показа читают до `--apply`.
+  Из базы ничего не удаляется: запись видна через `show` и `recall --archived`, а
+  `memgraph prune --restore <номер>` возвращает её в поиск насовсем. По возрасту
+  никогда не уходят распоряжения владельца, решения, правила, риски, ловушки,
+  требования, ограничения и всё, на что есть действующая ссылка.
 - **По смыслу.** Новое решение отменяет старое. Связь `supersedes` пишется сразу,
   той же командой, что и новое решение. Пропущенные замены раз в месяц находит
   `memgraph prune --pairs`: агент закрывает очевидные пары своих записей, а
@@ -359,12 +361,12 @@ end is a violation. `recall` is semantic plus keyword: query by meaning, and nev
 treat a keyword miss as proof that nothing was recorded.
 
 **Keep it current.** When the startup slice prints `Maintenance:`, and at least
-monthly: `memgraph prune`, `prune --apply`, then `prune --pairs`; close replaced
+monthly: `memgraph prune`, read its samples, `prune --apply`, then `prune --pairs`; close replaced
 agent records with a `supersedes` edge, commit `.agent/memory.db`, and pack the
 history with `git gc --prune=never`: every commit stores the whole DB file. An
 owner order is closed only by the owner's newer words: take such pairs, and
 unclear ones, to the owner. Old process records leave search but stay in the DB
-(`recall --archived`).
+(`recall --archived`; `prune --restore <id>` returns one).
 
 **Documents index.** Every create, update, move or delete of a managed document
 (`docs/**/*.md`, `AGENTS.md`, `.agent/tasks/**/spec.md`) finishes in the same work

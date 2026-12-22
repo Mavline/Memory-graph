@@ -67,7 +67,7 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
                 " next_action, source_file, source_line) VALUES (?,'checkpoint',?,?,?,'x',1)",
                 (ev, ts, "сделано " * 90, "дальше " * 90))
         for i in range(300):
-            self._claim("observation", f"old {i}", 60)
+            self._claim("status", f"old {i}", 60)
 
         text = MEMGRAPH.render_startup_slice(self.db, 90 * 1024 * 1024)
 
@@ -99,6 +99,7 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         self.assertEqual("\n".join(self.db.iterdump()), before)
 
     def test_prune_moves_only_aged_unprotected_records(self) -> None:
+        self._run_cli("prune", "--keep-knowledge", "off")
         gone = [self._claim("observation", "старое наблюдение про датчик", 31),
                 self._claim("status", "status", 31), self._claim("fact", "fact", 91)]
         linked = self._claim("observation", "linked", 200)
@@ -129,22 +130,40 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         found = self._run_cli("recall", "ДАТЧИК наблюдение", "--archived")
         self.assertEqual([h["object_id"] for h in found["hits"]], gone[:1])
 
-    def test_knowledge_project_loses_only_step_logs(self) -> None:
+    def test_by_default_only_step_logs_leave_by_age(self) -> None:
         log = [self._claim("fact", "Observed result: push done. Next safe action: verify", 200),
                self._claim("observation", "Наблюдаемый результат: готово. Следующее действие: пуш", 60),
                self._claim("status", "queue", 60)]
         kept = [self._claim("fact", "Камера робота отдаёт застывшие координаты", 400),
                 self._claim("observation", "Павел вёл наружную рекламу 1999-2005", 400)]
 
-        self.assertEqual(self._run_cli("prune")["total"], 5)
-        self.assertEqual(self._run_cli("prune", "--keep-knowledge", "on")["total"], 3)
+        self.assertEqual(self._run_cli("prune")["total"], 3)
         self.assertTrue(self._run_cli("prune", "--apply")["keep_knowledge"])
         self.assertFalse(any(self._in_search(oid) for oid in log))
         self.assertTrue(all(self._in_search(oid) for oid in kept))
         self.assertEqual(self._run_cli("prune", "--keep-knowledge", "off")["total"], 2)
 
+    def test_restored_claims_stay_in_search_and_a_bad_id_restores_nothing(self) -> None:
+        back = self._claim("status", "Датчик давления: 6 бар на входе", 60)
+        gone = self._claim("status", "queue", 60)
+        live = self._claim("rule", "live", 1)
+        self._run_cli("prune", "--apply")
+
+        self._run_cli_expect_exit("prune", "--restore", str(back), str(live))
+        self.assertFalse(self._in_search(back))
+        self.assertEqual(self._run_cli("prune", "--restore", str(back))["restored"], 1)
+
+        self.assertTrue(self._in_search(back))
+        self.assertFalse(self._in_search(gone))
+        self.assertEqual(self._run_cli("prune")["total"], 0)
+        self.assertEqual(self.db.execute(
+            "SELECT status FROM claims WHERE object_id=?", (back,)).fetchone()[0], "active")
+        self.assertEqual(self.db.execute(
+            "SELECT COUNT(*) FROM memory_vec WHERE rowid=?", (back,)).fetchone()[0], 1)
+
     def test_recall_points_to_matching_archived_facts(self) -> None:
         self._claim("fact", "Датчик давления установлен на входе", 200)
+        self._run_cli("prune", "--keep-knowledge", "off")
         self._run_cli("prune", "--apply")
         self.assertEqual(MEMGRAPH.archived_fact_matches(self.db, "датчик давления"), 1)
         self.assertEqual(MEMGRAPH.archived_fact_matches(self.db, "совсем другая тема"), 0)

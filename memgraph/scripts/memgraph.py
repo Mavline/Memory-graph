@@ -1425,14 +1425,15 @@ _STEP_LOG_WORDS = (
     "%ледующее действие%", "%ледующее безопасное действие%", "%аблюдаемый результат%",
     "%роверенное состояние%", "%амеченное действие%",
 )
-# meta key: in this project facts and observations are the knowledge itself (a
-# person's record, a machine's behaviour), so by age only step logs leave search.
+# Age does not tell knowledge from a trace: facts and observations leave search by
+# age only when they are step logs. meta value "off" lifts that for one project.
 KEEP_KNOWLEDGE_KEY = "prune_keep_knowledge"
+RESTORED_TAG = "restored"  # index_docs tag: brought back on purpose, never leaves by age
 
 
 def keeps_knowledge(conn: sqlite3.Connection) -> bool:
     row = conn.execute("SELECT value FROM meta WHERE key=?", (KEEP_KNOWLEDGE_KEY,)).fetchone()
-    return bool(row) and row[0] == "on"
+    return row is None or row[0] != "off"
 
 
 def prune_candidates(conn: sqlite3.Connection) -> Dict[str, List[int]]:
@@ -1447,8 +1448,9 @@ def prune_candidates(conn: sqlite3.Connection) -> Dict[str, List[int]]:
         plan[name] = [
             int(row[0])
             for row in conn.execute(
-                f"SELECT x.object_id FROM ({sql}) x JOIN index_docs i ON i.object_id = x.object_id",
-                list(params),
+                f"SELECT x.object_id FROM ({sql}) x JOIN index_docs i ON i.object_id = x.object_id"
+                " WHERE ',' || i.tags || ',' NOT LIKE ?",
+                [*params, f"%,{RESTORED_TAG},%"],
             )
         ]
 
@@ -1532,6 +1534,46 @@ def apply_prune(conn: sqlite3.Connection, plan: Dict[str, List[int]]) -> None:
         raise
 
 
+def _compact(conn: sqlite3.Connection) -> None:
+    try:  # space only; another open session may hold the file
+        conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('optimize')")
+        conn.execute("VACUUM")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.OperationalError as exc:
+        log(f"done, but the file was not compacted: {exc}")
+
+
+def restore_claims(conn: sqlite3.Connection, ids: Sequence[int]) -> int:
+    """Bring archived claims back into search: all of the given ids or none."""
+    wanted = set(ids)
+    rows = [
+        row for row in conn.execute(
+            """
+            SELECT c.object_id, c.claim_type, c.statement, COALESCE(e.canonical_name, '')
+            FROM claims c LEFT JOIN entities e ON e.object_id = c.entity_object_id
+            WHERE c.status = 'archived'
+            """
+        ) if row[0] in wanted
+    ]
+    missing = sorted(wanted - {row[0] for row in rows})
+    if missing:
+        die(f"not archived claims: {missing}", where="prune --restore", code=2)
+    docs = [_claim_projection(kind, text, entity) for _, kind, text, entity in rows]
+    vectors = call_embed_batch([doc["embedding_text"] for doc in docs])
+    ts = now_utc()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        for (oid, *_), doc, vec in zip(rows, docs, vectors):
+            doc["tags"] += f",{RESTORED_TAG}"
+            conn.execute("UPDATE claims SET status='active' WHERE object_id=?", (oid,))
+            materialize(conn, int(oid), "claim", **doc, aliases="", ts=ts, precomputed_vec=vec)
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.rollback()
+        raise
+    return len(rows)
+
+
 def similar_pairs(conn: sqlite3.Connection, limit: int) -> List[Dict[str, Any]]:
     """Closest pairs of live decisions/rules/policies, for a human-level check
     of whether the newer one replaced the older one. Age alone cannot tell."""
@@ -1575,6 +1617,11 @@ def cmd_prune(args: argparse.Namespace) -> None:
                   ensure_ascii=False, indent=1)
         sys.stdout.write("\n")
         return
+    if args.restore:
+        json.dump({"ok": True, "restored": restore_claims(conn, args.restore)}, sys.stdout)
+        _compact(conn)
+        sys.stdout.write("\n")
+        return
     if args.keep_knowledge:
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                      (KEEP_KNOWLEDGE_KEY, args.keep_knowledge))
@@ -1598,16 +1645,13 @@ def cmd_prune(args: argparse.Namespace) -> None:
                 f"SELECT object_id, title FROM index_docs WHERE object_id IN ({marks})", samples
             )
         ]
-        result["next"] = "memgraph prune --apply; nothing is deleted, see recall --archived"
+        result["next"] = (
+            "read the samples: knowledge among them means stop; then memgraph prune --apply "
+            "(nothing is deleted: recall --archived finds it, prune --restore ID returns it)")
     elif result["total"]:
         apply_prune(conn, plan)
         result["applied"] = True
-        try:  # space only; another open session may hold the file
-            conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('optimize')")
-            conn.execute("VACUUM")
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        except sqlite3.OperationalError as exc:
-            log(f"pruned, but the file was not compacted: {exc}")
+        _compact(conn)
         result["in_search_after"] = conn.execute("SELECT COUNT(*) FROM index_docs").fetchone()[0]
         result["size_mib_after"] = round(db_path.stat().st_size / 1048576, 1)
     json.dump(result, sys.stdout, ensure_ascii=False)
@@ -2249,6 +2293,18 @@ def cmd_write_decision(args: argparse.Namespace) -> None:
     sys.stdout.write("\n")
 
 
+def _claim_projection(claim_type: str, statement: str, entity: str) -> Dict[str, str]:
+    return {
+        "title": f"[{claim_type}] {statement[:80]}",
+        "summary": statement,
+        "body": statement,
+        "tags": claim_type + (f",entity:{entity}" if entity else ""),
+        "embedding_text": compose_embedding_text(
+            [("ClaimType", claim_type), ("Statement", statement), ("Entity", entity)]
+        ),
+    }
+
+
 def cmd_write_claim(args: argparse.Namespace) -> None:
     ts = now_utc()
     statement = args.statement.strip()
@@ -2271,16 +2327,7 @@ def cmd_write_claim(args: argparse.Namespace) -> None:
         else:
             log(f"warning: entity '{args.entity}' not found; storing claim without entity link")
 
-    title = f"[{claim_type}] {statement[:80]}"
-    summary = statement
-    body = statement
-    embedding_text = compose_embedding_text(
-        [
-            ("ClaimType", claim_type),
-            ("Statement", statement),
-            ("Entity", args.entity or ""),
-        ]
-    )
+    doc = _claim_projection(claim_type, statement, args.entity or "")
 
     if args.dry_run:
         json.dump(
@@ -2288,7 +2335,7 @@ def cmd_write_claim(args: argparse.Namespace) -> None:
                 "ok": True,
                 "dry_run": True,
                 "object_type": "claim",
-                "embedding_text": embedding_text,
+                "embedding_text": doc["embedding_text"],
             },
             sys.stdout,
             ensure_ascii=False,
@@ -2328,12 +2375,8 @@ def cmd_write_claim(args: argparse.Namespace) -> None:
             conn,
             obj_id,
             "claim",
-            title=title,
-            summary=summary,
-            body=body,
-            tags=claim_type + (f",entity:{args.entity}" if args.entity else ""),
+            **doc,
             aliases="",
-            embedding_text=embedding_text,
             ts=ts,
         )
         for rel_target in args.relates_to or []:
@@ -5552,7 +5595,10 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--pairs", type=int, nargs="?", const=20, default=0, metavar="N",
                     help="list the N closest pairs of live decisions/rules to check for replaced ones")
     pr.add_argument("--keep-knowledge", choices=["on", "off"],
-                    help="store in this DB: facts and observations leave by age only when they are step logs")
+                    help="on (default): facts and observations leave by age only when they are step logs;"
+                         " off: all of them leave; stored in this DB")
+    pr.add_argument("--restore", type=int, nargs="+", metavar="ID",
+                    help="return archived claims to search for good (age no longer takes them)")
     pr.set_defaults(func=cmd_prune)
 
     idoc = sub.add_parser(
