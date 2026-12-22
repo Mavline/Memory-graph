@@ -119,7 +119,7 @@ available local hook). Keep `CLAUDE.md` as `@AGENTS.md` so Claude reads the same
 runtime rule.
 
 Antigravity (`agy`) reads `AGENTS.md` from the start folder up to the repository
-root, so the same Startup Discipline rule covers it.
+root, so the same startup rule covers it.
 
 `session-context` is read-only SQL, so startup works offline and before the key is
 set. Its digest stays under 6,000 characters because Claude Code shows only a

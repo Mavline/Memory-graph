@@ -1,8 +1,8 @@
 # Agent Operating Instructions
 
 This repository maintains the portable `memgraph` memory kit and its canonical
-project-memory doctrine. Keep instructions universal for Claude, Codex,
-macOS/Linux, and Windows.
+project-memory doctrine. Keep instructions universal for Claude, Codex, Gemini
+(Antigravity), macOS/Linux, and Windows.
 
 ## Startup Discipline
 
@@ -11,11 +11,11 @@ Before non-trivial work:
 1. Run `git status --short --branch`.
 2. If `.agent/memory.db` exists, run `memgraph/memgraph session-context` on
    macOS/Linux or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File
-   memgraph/memgraph.ps1 session-context` on Windows.
-3. Read `project-memory-structure-instruction.md`, then the relevant files under
-   `memgraph/`.
-
-If `.agent/memory.db` does not exist, the memory skill is idle for this repo.
+   memgraph/memgraph.ps1 session-context` on Windows. If it does not exist, the
+   memory skill is idle for this repo.
+3. Read the sections of `project-memory-structure-instruction.md` and the files
+   under `memgraph/` that the task touches; read the doctrine whole only when
+   changing the doctrine itself.
 
 ## Source Hierarchy
 
@@ -31,13 +31,26 @@ If `.agent/memory.db` does not exist, the memory skill is idle for this repo.
   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1`
   on Windows. `pwsh` is optional when PowerShell 7 is installed.
 - Do not call `memgraph/scripts/*.py` directly except documented bootstrap via
-  the venv python.
-- Keep Claude integration in `.claude/settings.json`; keep Codex startup rules
-  in `AGENTS.md`; keep `CLAUDE.md` as `@AGENTS.md`.
+  the venv python and the tests below.
+- Keep Claude integration in `.claude/settings.json`; keep Codex and Antigravity
+  startup rules in `AGENTS.md`; keep `CLAUDE.md` as `@AGENTS.md`.
 - Do not commit per-machine assets: `.env`, `memgraph/venv/`, `memgraph/vendor/`,
   archives, backups, Python caches, or local `.agent/` scratch state.
+
+## Kit Changes
+
+- Projects carry copies of `memgraph/` and take updates from this repository. A
+  generic fix made in a project copy comes back here; project-specific corpus or
+  settings stay in that project.
+- Engine behavior, `memgraph/SKILL.md`, and the doctrine change together.
+- `session-context` stays read-only, makes no API call, and fits
+  `SLICE_MAX_CHARS`; `prune` never deletes a typed row. Try a change to either on
+  a copy of a real project's `memory.db`, never on the original.
+- Tests, from `memgraph/tests` with the kit's venv python and no API key:
+  `env -u OPENAI_API_KEY ../venv/bin/python -m unittest discover`
 
 ## Git Discipline
 
 Stage only intentional source files, verify before committing, and keep generated
-archives/backups out of the repository.
+archives/backups out of the repository. Commit and push to `origin/main` in the
+same turn: other machines and projects take the kit from GitHub.

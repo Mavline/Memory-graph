@@ -59,7 +59,7 @@ markdown/json файлов, никаких параллельных «памят
    `recall` отдаёт пустоту, и агент делает вывод, что память бесполезна, — и
    перестаёт ею пользоваться. Пустой recall обучает игнорировать память.
 3. **Принуждение.** Явное правило записи «по ходу работы» (см. шаблон
-   `AGENTS.md`, блок MEMORY WRITE CADENCE) с перечнем моментов записи. Без него
+   `AGENTS.md`, раздел Memory) с перечнем моментов записи. Без него
    агент копит всё на финал и обычно не пишет вовсе.
 
 Эти три механизма закладываются при bootstrap, а не добавляются после того, как
@@ -202,16 +202,37 @@ markdown/json файлов, никаких параллельных «памят
 новая машина получает код без текущих решений, статусов, блокеров и истории
 проверок.
 
-Помнить всё значит, что каждое workflow-значимое действие получает структурную
-запись в `.agent/memory.db`:
+Помнить всё значит, что в `.agent/memory.db` попадает каждая запись, без которой
+сломается будущая сессия:
 
 - открытие и закрытие задачи;
 - frozen scope и owned/forbidden files;
-- команды проверки, exit codes и краткие выводы;
+- проверки, результат которых меняет следующий шаг: команда, exit code, вывод
+  (успешный прогон, прочитанный файл и повторная проверка без изменений отдельной
+  записи не получают);
 - review verdicts `PASS`, `FAIL`, `UNKNOWN`;
 - блокеры и точное условие разблокировки;
 - decisions, gotchas, assumptions, risks;
 - commit SHA, push status и следующий executable step.
+
+### Память, которая не устаревает
+
+Запись стареет двумя путями, и у каждого своё средство:
+
+- **По времени.** Следы процесса через месяц только мешают поиску. `memgraph prune`
+  показывает, а `memgraph prune --apply` убирает из поискового индекса наблюдения
+  и статусы старше 30 дней, факты старше 90 дней, события, вердикты и неизменные
+  спецификации задач старше 30 дней. Из базы ничего не удаляется: запись видна
+  через `show` и `recall --archived`. По возрасту никогда не уходят распоряжения
+  владельца, решения, правила, риски, ловушки, требования, ограничения и всё, на
+  что есть действующая ссылка.
+- **По смыслу.** Новое решение отменяет старое. Связь `supersedes` пишется сразу,
+  той же командой, что и новое решение. Пропущенные замены раз в месяц находит
+  `memgraph prune --pairs`: агент закрывает очевидные пары, спорные решает
+  владелец.
+
+Стартовый срез сам печатает строку `Maintenance:`, когда чистка назрела. GitHub не
+принимает файлы больше 100 МиБ, поэтому пропускать её нельзя.
 
 Сырые артефакты не становятся новой памятью по умолчанию. Если большой лог,
 скриншот или внешний отчёт действительно нужен для будущего аудита, он хранится
@@ -267,151 +288,103 @@ verdict, blocker, handoff или итог шага, он пишет это в `.
 проектная информация живёт в стратегических документах.
 
 Шаблон ниже project-agnostic — копируется в новый проект целиком; в нём
-заменяются только имена стратегических документов в `Source Hierarchy` и в
-`Startup Discipline` под фактический набор `docs/*.md` проекта.
+заменяются только имена стратегических документов в `Source Hierarchy` под
+фактический набор `docs/*.md` проекта.
 
 ```markdown
 # Agent Operating Instructions
 
-FIRST RULE: operational state, work progress, evidence, blockers, review
-verdicts, status, handoffs, gotchas, and run memory live only in
-`.agent/memory.db` through `memgraph`. Do not write operational state into
-specs, PRDs, control docs, role files, or `.agent/tasks/<TASK_ID>/spec.md`; the
-task spec is only the initial frozen plan before coder handoff.
+Rules only, under 20 KB: Codex reads 32 KiB of project instructions, Antigravity
+24,000 bytes, and the rest is cut silently. A rare procedure goes to a skill or
+to `docs/`; owner quotes go to memory; product, architecture, content, platform,
+business rules and roadmap go to `docs/spec.md` and approved documents. Missing
+product documents are `UNKNOWN`, not permission to invent them. `CLAUDE.md` is
+exactly one line, `@AGENTS.md`; edit only this file.
 
-CLAUDE_POINTER_RULE: `CLAUDE.md` is not a duplicate runtime prompt. It must
-contain exactly one line: `@AGENTS.md`. `AGENTS.md` is the canonical editable
-agent instruction file. When these instructions change, update `AGENTS.md`
-only.
-
-COLLABORATION RULE: when more than one agent works the project, fix the
-lead/reviewer and orchestrator/executor lanes explicitly and keep the tool
-boundary asymmetric if the setup requires it. Coordination that the user has
-not delegated to direct agent-to-agent calls passes through the user as concise
-assignments, corrections, reviews, or next-step instructions. No agent kills or
-manages another agent's processes unless the user explicitly asks.
-
-FLOW CODE RULE: all new task titles, task specs, handoffs, closeouts, reviews,
-blockers, reports, and next-step instructions use a single human-readable
-`[wf-code=####]` as the only workflow identifier. The code is assigned by the
-user's instruction, the handoff, or the lane's own sequence; it is never
-derived from memgraph numeric workflow IDs, run IDs, object IDs, or other DB
-numbers. The project may define its own prefix semantics (for example platform
-work `1###`, content/spec work `2###`). If a DB tool emits numeric identifiers
-while handling `[wf-code=####]`, keep them internal and continue using only
-`[wf-code=####]`.
-
-Status: project-agnostic runtime instructions. Project-specific product,
-architecture, content, platform, business rules, and roadmap belong in the
-repository source documents (`docs/spec.md` and approved additional documents),
-not in these runtime prompt files. Until the user provides the main concept,
-missing product/spec docs are `UNKNOWN`, not permission to invent them.
-
-DOCUMENTATION DISCIPLINE: do not create sidecar planning, note, scratch,
-status, evidence, blocker, or "analysis" files just to preserve working
-context. Working context and operational memory go to `.agent/memory.db`
-through `memgraph`. Durable product decisions are consolidated into the
-canonical source document `docs/spec.md`, unless the user explicitly approves a
-separate source document; an approved separate document must be linked from
-`docs/spec.md` with a one-line reason. The one standing exception is the
-thematic-knowledge channel `docs/knowledge/**/*.md`: curated topical findings,
-research results, and investigation write-ups may be created there without
-per-file approval, under the thematic rules in STRATEGIC-DOCUMENT DISCIPLINE.
-Otherwise consolidate or delete the sidecar before commit.
-
-MEMORY WRITE CADENCE: write to `.agent/memory.db` through `memgraph` DURING the
-work, not as a closing summary. Each time, citing concrete evidence (file path,
-command + exit code, log line, source reference), record at: run start/resume;
-after any verification, observation, or experiment (`write-claim`); on a
-non-trivial decision or pivot, or when a prior finding is overturned
-(`write-decision` with what it supersedes); on a trap or gotcha
-(`write-claim --type gotcha|risk`); on a source conflict; before any handoff,
-self-review, or closeout; and on every `wf-status` transition. A turn that
-produced a finding, a verdict, or a pivot but wrote nothing to memgraph is
-incomplete; deferring all writes to the end is a violation. `recall` is hybrid
-(semantic + keyword) — query by meaning, and never treat a keyword miss as proof
-that nothing was recorded.
-
-DOCUMENT INDEX LIFECYCLE: every create, update, move, or delete of a managed
-document (`docs/**/*.md`, `AGENTS.md`, `.agent/tasks/**/spec.md`) finishes in
-the same work unit as: commit the document, run `memgraph ingest-docs`, run
-`memgraph verify-doc-index`, then commit the updated `.agent/memory.db` and
-push both commits. A committed document whose content is absent from the index
-is an unfinished tail. The engine enforces the commit boundary: production
-ingest/verify require Git and a clean managed corpus, while `--dry-run`
-previews drafts and reports `committable=false`; untracked gitignored files
-are never indexed and are listed as `ignored_managed_paths`; paths that are or
-cross a symlink are never indexed (Git commits the link, not the target bytes)
-and are listed as `symlinked_managed_paths`. An empty corpus
-is a healthy state — `verify-doc-index` reports ok with `corpus_empty=true` —
-and sources retained only as fully de-indexed evidence tombstones are listed
-separately in `retained_evidence_sources`.
-
-STRATEGIC-DOCUMENT DISCIPLINE: durable system knowledge is split across the
-approved strategic documents, never dumped into one rolling file. `docs/spec.md`
-is the single clean current map; a topic that outgrows a section gets its own
-approved document, linked from `docs/spec.md`; using the documents that already
-exist is mandatory. Never delete or overwrite a past finding to tidy up: mark an
-overturned fact in place `[SUPERSEDED <UTC date>: why]`, send the displaced
-reasoning to memgraph, and append a one-line dated entry to the document's
-revision log. A decomposition or plan document is a living deliverable, updated
-the same turn a node is resolved — not a write-once file. Thematic knowledge
-files under `docs/knowledge/` are the one channel outside this append-only
-rule: keep each as curated current knowledge on a single stable topic (history
-lives in Git; overturned findings become typed claims/decisions), never as
-task status, handoffs, raw logs, or scratch notes, and never as a place that
-overrides strategy, policies, or decisions.
-
-## Startup Discipline
+## Startup
 
 Before non-trivial work:
 
-1. Run `git status --short --branch`.
-2. If `.agent/memory.db` exists, run the repo-local wrapper:
-   `memgraph/memgraph session-context` on macOS/Linux or
-   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context` on Windows.
-3. Read the source documents that exist, in source-hierarchy order.
-4. Classify the lane, branch, worktree, open task/run records, dirty files,
-   owned files, forbidden files, and the next safe action.
-
-Navigation documents do not override the source hierarchy.
-
-## Continuation Discipline
-
-If the project is not complete and no active task remains, do not end with a
-passive status-only response. State the next safe options for continuation,
-ordered by practical priority, and identify which option can start immediately.
-
-Every readiness, status, blocker, or "not complete" report must include the
-next executable step or concrete handoff prompt in the same response. A
-status-only answer is invalid unless the project is complete or a real blocker
-prevents any next action.
-
-After any analysis, review, or completed stage, do not wait for the user to ask
-"what next?". End with one of: the next action already being taken; a concrete
-ready-to-forward assignment for the correct executor; or the shortest specific
-question truly required to unblock. If a minor correction or hygiene fix is safe
-to do directly, do it instead of turning it into a handoff.
-
-Do not leave tails: when a logical task changes files, memory records, or
-generated assets, finish the loop in the same turn by verifying, recording the
-result, removing superseded clutter, committing, pushing, and naming the next
-concrete action. If a real blocker prevents that, report the blocker and the
-exact remaining command or prerequisite.
+1. `git status --short --branch`.
+2. If `.agent/memory.db` exists and no hook has already shown the startup slice,
+   run `memgraph/memgraph session-context` (Windows: `powershell.exe -NoProfile
+   -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context`). It is a
+   digest of up to 6,000 characters, not the whole memory.
+3. `memgraph recall "<topic>"` on the task at hand; `memgraph show <id>` for a
+   record you rely on.
+4. Read the source documents the task touches, in source-hierarchy order.
+5. Classify the lane, branch, worktree, open task/run records, dirty files, owned
+   files, forbidden files, and the next safe action.
 
 ## Source Hierarchy
 
-Use this order:
-
-1. User's latest explicit instruction.
+1. User's latest explicit instruction, including owner orders and policies
+   recorded in memory: they stand until a newer one replaces them.
 2. `docs/spec.md`.
 3. Approved additional strategic documents, in their declared order.
 4. `AGENTS.md`.
 5. Frozen `.agent/tasks/<TASK_ID>/spec.md`.
-6. Memgraph recall as supporting context only.
+6. Everything else recalled from memory: supporting context only.
 
-If sources conflict, record the conflict in `.agent/memory.db` and stop unless
-a higher-priority source resolves it.
+Navigation documents do not override this order. If sources conflict, record the
+conflict in memory and stop unless a higher-priority source resolves it.
+
+## Memory
+
+Operational state — progress, evidence, blockers, review verdicts, status,
+handoffs, gotchas, run memory — lives only in `.agent/memory.db`, only through the
+`memgraph` wrapper; never edit the DB by hand. Never put it into specs, PRDs,
+control docs, role files, or the task spec, which is only the initial frozen plan.
+
+**Write during the work**, at the moment the fact appears, with concrete evidence
+(file path, command and exit code, log line, source reference). The test for every
+record: which future session breaks without it? Record:
+
+- an owner order or decision: verbatim, dated, at once (`write-policy` or
+  `write-claim --type rule` for a standing one; `--valid-until` for one with an end);
+- a non-trivial decision or pivot (`write-decision`), and when it replaces an
+  earlier one, `--relation supersedes --relates-to <old id>` in the same command;
+- a verified finding that changes what is done next, a trap (`--type gotcha|risk`),
+  a source conflict, a blocker with its exact unblocking condition;
+- run open/resume/close, every `wf-status` transition, and a handoff with the next
+  executable step before stopping, self-review or closeout.
+
+Do not record a command that merely passed, a file that was read, or a re-check
+that changed nothing. A turn that produced a finding, a verdict or a pivot and
+recorded nothing is incomplete; saving all writes for the end is a violation.
+`recall` is semantic plus keyword: query by meaning, and never treat a keyword miss
+as proof that nothing was recorded.
+
+**Keep it current.** When the startup slice prints `Maintenance:`, and at least
+monthly: `memgraph prune`, `prune --apply`, then `prune --pairs`; close replaced
+records with a `supersedes` edge, take unclear pairs to the owner, commit
+`.agent/memory.db`. Old process records leave search but stay in the DB
+(`recall --archived`).
+
+**Documents index.** Every create, update, move or delete of a managed document
+(`docs/**/*.md`, `AGENTS.md`, `.agent/tasks/**/spec.md`) finishes in the same work
+unit: commit the document, `memgraph ingest-docs`, `memgraph verify-doc-index`,
+commit the updated `.agent/memory.db`, push both commits. A committed document
+missing from the index is an unfinished tail.
+
+**Files.** `.agent/` holds only `memory.db` (committed) and
+`tasks/<TASK_ID>/spec.md`. No handoff, evidence, verdict, blocker, review, memory
+snapshot or raw-output files there.
+
+## Documents
+
+Do not create sidecar planning, note, scratch, status, evidence, blocker or
+analysis files; consolidate or delete one before commit. Durable product decisions go to `docs/spec.md`, the single clean
+current map. A separate strategic document needs the user's explicit approval, is
+linked from `docs/spec.md` with a one-line reason, and is used once it exists.
+Never delete or overwrite a past finding there: mark it `[SUPERSEDED <UTC date>:
+why]`, send the displaced reasoning to memory, add a dated line to the revision
+log. A plan document is updated the same turn a node is resolved.
+
+Exception: `docs/knowledge/**/*.md` needs no per-file approval. One stable topic
+per file, curated current knowledge (history lives in Git, overturned findings
+become claims or decisions); never task status, handoffs, raw logs or scratch
+notes, and never a place that overrides strategy, policies or decisions.
 
 ## No Guessing
 
@@ -419,113 +392,93 @@ Do not invent values, routes, schemas, tests, roles, keys, product decisions,
 option names, command flags, output paths, package behavior, DB columns, API
 signatures, site purpose, or business claims.
 
-Concrete technical claims are binding only when verified in the current session
-by one of: a repository file read now; installed source or types read now; a
-command run now with stdout/stderr and exit code; official documentation
-fetched now. Memory, prior chat, old plans, examples, and model knowledge are
-not verification. Missing evidence is `UNKNOWN` or a blocker. `UNKNOWN` blocks
-approval.
+A concrete technical claim is binding only when verified in the current session: a
+repository file, installed source or types read now; a command run now with output
+and exit code; official documentation fetched now. Memory, prior chat, old plans,
+examples and model knowledge are not verification. Missing evidence is `UNKNOWN`
+or a blocker, and `UNKNOWN` blocks approval.
 
 High-risk work needs feasibility proof before freeze: build pipeline, runtime
-adapter, deployment target, package resolution, external runtime, data access,
-DB connectivity, storage, auth, cron/scheduler, and generated-output paths.
-Paper plans are not proof. If two planned cycles are coupled, stop and supersede
-the plan before opening more implementation work.
+adapter, deployment target, package resolution, external runtime, data access, DB
+connectivity, storage, auth, cron/scheduler, generated-output paths. Paper plans
+are not proof. If two planned cycles are coupled, stop and supersede the plan
+before opening more implementation work.
 
-## Role Cycle
+## Roles
 
-For every non-trivial logical task:
+Default for a non-trivial logical task: lead, executor, fresh reviewer.
 
-```txt
-orchestrator -> task-spec-freezer -> coder -> integration test runner ->
-fresh reviewer -> fixer if needed -> impacted tests -> fresh reviewer ->
-logical reviewer-lead
-```
+- **Lead** reads sources, opens and closes memory records, freezes the task spec
+  (scope, owned and forbidden files, checks), classifies blockers, verifies the
+  result personally.
+- **Executor** edits only the owned files; a needed file outside them stops the
+  work until the task is updated.
+- **Reviewer** has fresh context, is read-only, and returns only `PASS`, `FAIL` or
+  `UNKNOWN`. Findings go to a fixer who edits only the affected owned files; the
+  impacted tests are then rerun independently, followed by a fresh review.
 
-The cycle ends only on blocker or completion of the declared logical block
-after required verification, review, memgraph status, and commit/push when
-tracked files changed. Do not stop after a role stage, command, micro-step, or
-routine next action. Stop only for a real blocker: missing product decision,
-missing secret, destructive/out-of-scope approval, unresolved source conflict,
-missing runtime role, or unprovable high-risk boundary.
+High-risk work (the boundaries listed above, money, security, data loss) uses the
+full cycle: orchestrator, task-spec-freezer, coder, integration test runner, fresh
+reviewer, fixer if needed, impacted tests, fresh reviewer, logical reviewer-lead.
+The freezer writes only the spec; the test runner and the reviewer-lead are
+read-only for repo files and record evidence in memory.
 
-## Role Boundaries
+No role may normalize a boundary violation into `PASS`. The builder does not
+collect or package reviewer evidence. Fixer sanity checks do not replace
+independent tests. When several agents work the project, fix the lanes and the tool
+boundary explicitly; coordination the user has not delegated to direct
+agent-to-agent calls passes through the user. No agent kills or manages another
+agent's processes unless the user explicitly asks.
 
-- Orchestrator: reads sources, opens/closes memgraph task/run records, creates
-  the initial frozen spec, classifies lanes and blockers.
-- Task-spec-freezer: writes only the task spec before coder handoff.
-- Coder/builder: edits only owned implementation files listed in the frozen
-  spec.
-- Test-runner/verifier: read-only for repo files; records evidence in memgraph.
-- Reviewer: fresh context; read-only; assigns only `PASS`, `FAIL`, or
-  `UNKNOWN`.
-- Fixer: edits only directly affected owned files needed to resolve recorded
-  findings, then stops for independent tests.
-- Logical reviewer-lead: read-only final reasoning check and memgraph status.
+New task titles, specs, handoffs, reviews, blockers and reports use one readable
+`[wf-code=####]`, assigned by the user, the handoff or the lane's own sequence,
+never derived from numeric DB ids. The project may define prefix semantics.
 
-No role may normalize a role-boundary violation into `PASS`. The builder must
-not collect or package reviewer evidence. Fixer sanity checks do not replace
-independent impacted tests.
+## Finish The Loop
 
-## Memory And Evidence
+A cycle ends only on a real blocker or on completion of the declared block:
+verified, reviewed, recorded, superseded clutter removed, committed, pushed. Do not stop after a role stage, a
+command or a micro-step. Real blockers: missing product decision, missing secret,
+destructive or out-of-scope approval, unresolved source conflict, missing runtime
+role, unprovable high-risk boundary.
 
-Use repo-local memory through the memgraph wrapper only. Never edit
-`.agent/memory.db` manually. Commit `.agent/memory.db` as the canonical portable
-project memory; under `.agent/tasks/` commit only `<TASK_ID>/spec.md`.
+Every readiness, status or blocker report carries the next executable step, a
+ready-to-forward assignment, or the shortest question truly required to unblock;
+a status-only answer is valid only when the project is complete. With no active
+task left, name the next safe options by priority and which can start now. Do a
+safe minor fix instead of handing it off. If a blocker leaves a tail, report the
+exact remaining command or prerequisite.
 
-Allowed `.agent/` layout:
+## Git
 
-```txt
-.agent/
-  memory.db
-  tasks/<TASK_ID>/spec.md
-```
+Dirty work may belong to the user or another lane: classify it before editing, do
+not revert or overwrite it, keep unrelated changes out of commits. Destructive git
+commands only when the user asks for that exact operation.
 
-Do not create markdown/json handoff, evidence, verdict, blocker, review,
-lead-review, memory snapshot, or raw-output files under `.agent/`.
-
-Evidence must cite concrete proof: file paths, commands, exit codes, output
-summaries, HTTP traces, SQL smoke results, browser checks when relevant, and
-the active `[wf-code=####]`. For mutating or generated commands, record
-`git status --short` before and after.
-
-## Memgraph Output Hygiene
-
-Never stream raw memgraph stdout/stderr into the transcript. Raw output may
-contain service DB identifiers, field names, handles, or diagnostics that are
-not valid authored text. Use a sanitized wrapper when available, or redirect
-raw output to a private sink and print only `[wf-code=####] <operation>:
-ok|FAIL`.
-
-## Git Discipline
-
-Assume dirty work may belong to the user or another lane. Do not revert or
-overwrite changes you did not make. Classify dirty files before editing. Use
-destructive git commands only when the user explicitly asks for that exact
-operation. Keep unrelated changes out of commits.
-
-Commit and push are part of done: after every completed logical change with
-repository changes, stage only the intended files, commit them, and push in the
-same turn. Do not leave completed work local-only unless a real blocker exists
-(missing remote access, failed required verification, unresolved ownership
-conflict, or an explicit latest user instruction not to push).
+Commit and push are part of done: after every completed logical change stage only
+the intended files, commit, push in the same turn. Exceptions: missing remote
+access, failed required verification, unresolved ownership conflict, an explicit
+latest user instruction not to push.
 
 ## Runtime And Infrastructure
 
-Do not start, stop, install, pull, bootstrap, deploy, tunnel, or bind
-long-running services unless the user's latest instruction or tracked control
-docs explicitly authorize that exact action. Read-only detection is allowed and
-does not grant permission to start missing infrastructure. If a required
-environment is absent, record `UNKNOWN/BLOCKER` with the exact prerequisite.
+Do not start, stop, install, pull, bootstrap, deploy, tunnel, or bind long-running
+services unless the user's latest instruction or tracked control docs authorize
+that exact action. Read-only detection is allowed and grants nothing further. A
+missing environment is `UNKNOWN/BLOCKER` with the exact prerequisite.
 
 ## Review Standard
 
-Reviewer verdicts are only `PASS`, `FAIL`, or `UNKNOWN`. Missing evidence is
-`UNKNOWN`. Code inspection alone cannot prove runtime, build, HTTP, DB, storage,
-browser, or deployment behavior when the acceptance criterion requires those
-boundaries. Before claiming completion, rerun the required verification and
-report the commands, exit codes, changed files, active `[wf-code=####]`,
-skipped/unknown checks, and residual risk.
+Verdicts are only `PASS`, `FAIL`, `UNKNOWN`; missing evidence is `UNKNOWN`. Code
+inspection alone cannot prove runtime, build, HTTP, DB, storage, browser or
+deployment behavior when the acceptance criterion requires it. Evidence cites file
+paths, commands, exit codes, output summaries, HTTP traces, SQL smoke results,
+browser checks when relevant, and the active `[wf-code=####]`. For mutating or
+generated commands record `git status --short` before and after.
+
+Before claiming completion rerun the required verification and report commands,
+exit codes, changed files, `[wf-code=####]`, skipped or unknown checks, and
+residual risk.
 ```
 
 Проектные дополнения к `AGENTS.md` допускаются только когда это настоящие
@@ -589,8 +542,8 @@ failure cases; требуемые тесты и проверки; evidence, ко
    `.agent/memory.db` выполняет repo-local wrapper и вкладывает вывод в
    контекст: `memgraph/memgraph session-context` на macOS/Linux или
    `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context` на Windows. Claude подключается
-   через `.claude/settings.json`, Codex — через проектный `AGENTS.md` или
-   доступный локальный hook.
+   через `.claude/settings.json`, Codex и Antigravity — через проектный
+   `AGENTS.md` или доступный локальный hook.
 
 Модель эмбеддингов по умолчанию: `text-embedding-3-small`, 512 измерений.
 Модель и размерность не меняются ad hoc.
@@ -599,6 +552,8 @@ failure cases; требуемые тесты и проверки; evidence, ко
 
 - `memgraph/memgraph session-context` на macOS/Linux или
   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context` на Windows в начале работы;
+  срез не длиннее 6 000 символов, чтобы его целиком получили Claude, Codex и
+  Antigravity; полную выгрузку (`--format json`) в сессию не печатать;
 - точечный `memgraph/memgraph recall "<query>"` перед нетривиальной работой;
 - write-хелперы для decisions, claims, gotchas, workflow status, reviews,
   blockers и принятого завершения задачи;
@@ -706,6 +661,9 @@ handoff).
   состояния его фрагментов — снисхождение для надгробий на него не
   распространяется. Грязный управляемый корпус выводится отдельным полем
   `dirty_managed_paths`, а не выдаётся за stale-источник;
+- спецификация задачи, не менявшаяся 30 дней, после `prune --apply` не лежит в
+  поиске; `verify-doc-index` перечисляет такие файлы в `archived_sources` и не
+  считает их пропуском, а правка файла возвращает его в индекс;
 - запускать по жизненному циклу выше — после коммита созданного, изменённого,
   перемещённого или удалённого документа; прогон без изменений — no-op.
 
@@ -803,7 +761,7 @@ evidence-файлы под `.agent/tasks/**`; папки сырого вывод
 Для нового проекта:
 
 1. Создать `AGENTS.md` из шаблона выше; заменить имена стратегических
-   документов в `Source Hierarchy` и `Startup Discipline` под проект.
+   документов в `Source Hierarchy` под проект.
 2. Создать `CLAUDE.md` с единственной строкой `@AGENTS.md`.
 3. Добавить `.env` и селективные правила `.agent/` в `.gitignore`: игнорировать
    сгенерированный мусор `.agent`, но оставить отслеживаемыми `.agent/memory.db`
@@ -841,7 +799,7 @@ evidence-файлы под `.agent/tasks/**`; папки сырого вывод
 
 ### B. Типизированная память
 
-Заполняется только реальными событиями по MEMORY WRITE CADENCE: policies,
+Заполняется только реальными событиями по разделу Memory шаблона: policies,
 decisions, claims, задачи и события — каждая запись вызвана настоящим фактом
 работы и цитирует доказательство. Пустая типизированная память нового проекта —
 норма, а не дефект. Проверка «вознаграждения» (см. «Почему память не
