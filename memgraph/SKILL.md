@@ -186,7 +186,7 @@ Every write goes through `memgraph` which handles the transactional insert into 
    - `memgraph write-policy --name "…" --scope orchestration --status active --effective-from EPOCH --source-file AGENTS.md --text "…"`
 9. **Relation.** After any write above, optionally attach `--relates-to <source_object_id>` one or more times to record typed edges (`supersedes`, `implements`, `contradicts`, `depends_on`, `evidence_for`, `solves`, `caused_by`, `blocks`, `parent_of`, `about`, `mentions`, `relates_to`, `documents`, `changes`, `invalidates`).
 
-All write helpers accept `--dry-run` which prints the computed `embedding_text`, its hash, the proposed row(s), and the exact SQL without touching the DB.
+`--dry-run` previews without writing in `write-decision`, `write-claim`, `write-entity`, `open-run`, `open-wf`, `open-tranche`, `update-tranche`, `close-tranche`, `refresh-views` and `ingest-docs`; the other writers do not have it (check `<command> --help`).
 
 ## Document ingestion (`ingest-docs`)
 
