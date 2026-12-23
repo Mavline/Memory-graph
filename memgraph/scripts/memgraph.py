@@ -3,8 +3,9 @@
 
 Subcommands:
     session-context       Startup digest for a fresh session (pure SQL, read-only).
-    recall "<query>"      Hybrid FTS + vector recall (1 embedding call);
-                           --archived searches what prune took out of the index.
+    recall "<query>"      Hybrid FTS + vector recall (1 embedding call), up to
+                           400 characters of each text; --archived searches
+                           what prune took out of the index.
     prune                  Preview / --apply: old process records leave the
                            search index, their rows stay in the database.
     show <object_id>      Full text of one object: typed row, body, evidence
@@ -754,6 +755,25 @@ def cmd_refresh_views(args: argparse.Namespace) -> None:
 def _clip(text: Any, limit: int) -> str:
     one_line = " ".join(str(text or "").split())
     return one_line if len(one_line) <= limit else one_line[: limit - 1].rstrip() + "…"
+
+
+RECALL_TEXT_CHARS = 400
+
+
+def _recall_text(oid: int, field: str, text: str, body: str = "") -> Dict[str, str]:
+    """The text of a recall hit, at most RECALL_TEXT_CHARS characters of it.
+
+    A text shown in part says so and names the command that prints it whole. So
+    does a document section: its summary is only the start of its body.
+    """
+    whole = body if body.startswith(text) else text
+    shown = text[:RECALL_TEXT_CHARS]
+    if shown == whole:
+        return {field: text}
+    return {
+        field: shown + "…",
+        "truncated": f"{len(shown)} of {len(whole)} characters, whole text: show {oid}",
+    }
 
 
 def _live_sql(alias: str, *, validity: bool = True) -> str:
@@ -1884,7 +1904,7 @@ def recall_archived(args: argparse.Namespace) -> None:
     replaced = _recall_invalidation_sources(conn, [row[2] for row in scored])
     hits = [
         {"object_id": oid, "object_type": kind, "date": time.strftime("%Y-%m-%d", time.gmtime(ts)),
-         "words_matched": f"{matched}/{len(words)}", "text": _clip(text, 400),
+         "words_matched": f"{matched}/{len(words)}", **_recall_text(oid, "text", text),
          **({"status": status} if status not in ("", "active", "archived") else {}),
          **({"invalidated_by": replaced[oid]} if oid in replaced else {})}
         for matched, ts, oid, kind, text, status in scored
@@ -2003,7 +2023,7 @@ def cmd_recall(args: argparse.Namespace) -> None:
     placeholders = ",".join("?" * len(ids))
     rows = conn.execute(
         f"""
-        SELECT object_id, object_type, title, summary, tags
+        SELECT object_id, object_type, title, summary, tags, body
         FROM index_docs
         WHERE object_id IN ({placeholders})
         """,
@@ -2019,7 +2039,7 @@ def cmd_recall(args: argparse.Namespace) -> None:
     for oid, adjusted_score, raw_score, authority_weight in ranked_scores:
         if oid not in by_id:
             continue
-        _, otype, title, summary, tags = by_id[oid]
+        _, otype, title, summary, tags, body = by_id[oid]
         if type_filter and otype not in type_filter:
             continue
         if (oid in invalidation_sources or oid in retired_ids) and not args.include_invalidated:
@@ -2028,7 +2048,7 @@ def cmd_recall(args: argparse.Namespace) -> None:
             "object_id": int(oid),
             "object_type": otype,
             "title": title,
-            "summary": summary,
+            **_recall_text(oid, "summary", summary, body),
             "tags": tags,
             "score": round(float(adjusted_score), 6),
             "raw_score": round(float(raw_score), 6),

@@ -577,7 +577,10 @@ failure cases; требуемые тесты и проверки; evidence, ко
   срез не длиннее 6 000 символов, чтобы его целиком получили Claude, Codex и
   Antigravity; полную выгрузку (`--format json`) в сессию не печатать, только
   нужные блоки: `session-context --only top_open_wf,open_runs`;
-- точечный `memgraph/memgraph recall "<query>"` перед нетривиальной работой;
+- точечный `memgraph/memgraph recall "<query>"` перед нетривиальной работой; ответ
+  показывает не больше 400 символов текста каждой записи; текст, показанный не
+  целиком, помечен полем `truncated`, полностью его печатает
+  `memgraph/memgraph show <id>`;
 - write-хелперы для decisions, claims, gotchas, workflow status, reviews,
   blockers и принятого завершения задачи;
 - никогда не писать строки в БД вручную;

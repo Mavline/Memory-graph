@@ -116,7 +116,10 @@ memgraph is the primary interface to project memory. Start small and pull the
 rest: `memgraph/memgraph session-context` is a digest of up to 6,000 characters
 (it says how many records did not fit), `memgraph/memgraph recall "<query>"` is
 the hybrid FTS+vector search, `memgraph/memgraph show <id>` is one object's full
-text. Recall hits, object bodies and timelines are never truncated. On Windows, use
+text. A recall hit shows at most 400 characters of a record's text and the first 300
+of a document section; a text shown in part is marked `truncated`, with its full
+length and the command that prints it whole. Object bodies and timelines are never
+truncated. On Windows, use
 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 <command>`;
 `pwsh` is an optional PowerShell 7 replacement, not a requirement.
 
@@ -307,8 +310,9 @@ document CONTENT retrievable by hybrid recall alongside typed records.
   `thematic_doc` chunks — keep weight `1.0` (search score reflects relevance;
   normative status is carried by `source_role` and explicit promotion to typed
   records, not by ranking penalties).
-- Final projection: `object_type`, `title`, full `summary`, `score`,
-  `raw_score`, `authority_weight`, and provenance/structured-row pointers.
+- Final projection: `object_type`, `title`, `summary` (at most 400 characters;
+  `truncated` marks a text shown in part), `score`, `raw_score`,
+  `authority_weight`, and provenance/structured-row pointers.
 - Hidden from recall and session-context by default: objects targeted by an
   active `invalidates` or `supersedes` edge, records whose own status is
   superseded, invalidated, rejected, retired or archived, and records past

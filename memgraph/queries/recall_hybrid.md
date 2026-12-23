@@ -19,7 +19,7 @@ Summed across both legs where the object appears. `60` is the classical RRF cons
 
 ## Returned columns
 
-`object_id`, `object_type`, `title`, `summary` (of a claim, its whole text), `tags`, fused `score`.
+`object_id`, `object_type`, `title`, `summary` (at most 400 characters), `truncated` (only on a text shown in part: its full length and the command that prints it whole, `show <id>`), `tags`, fused `score`.
 
 Use the returned `object_id` as a pointer — to pull the full structured row, query the specific table:
 
