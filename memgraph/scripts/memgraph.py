@@ -427,10 +427,14 @@ def add_relation(
     ts = now_utc()
     conn.execute(
         """
-        INSERT OR IGNORE INTO relations
+        INSERT INTO relations
             (source_object_id, relation, target_object_id, confidence,
              evidence_chunk_id, status, created_at)
         VALUES (?,?,?,?,?,'active',?)
+        ON CONFLICT(source_object_id, relation, target_object_id) DO UPDATE
+            SET status='active', retracted_at=NULL, confidence=excluded.confidence,
+                evidence_chunk_id=excluded.evidence_chunk_id
+            WHERE relations.status='retracted'
         """,
         (source_id, relation, target_id, confidence, evidence_chunk_id, ts),
     )
@@ -572,7 +576,7 @@ def collect_generated_view_refresh_plan(
                COALESCE(id.aliases, '')
         FROM generated_views gv
         LEFT JOIN index_docs id ON id.object_id = gv.object_id
-        ORDER BY gv.view_name
+        ORDER BY gv.view_name <> 'stale_or_conflicting_items', gv.view_name
         """
     ).fetchall()
     requested = {name.strip() for name in (view_names or []) if (name or "").strip()}
@@ -592,6 +596,8 @@ def collect_generated_view_refresh_plan(
             continue
         if not (source_query or "").strip():
             raise ValueError(f"generated_view '{view_name}' has empty source_query")
+        if view_name != "stale_or_conflicting_items":  # the one that lists replaced records; it goes first
+            _hide_replaced(conn)
         try:
             cursor = conn.execute(source_query)
         except sqlite3.Error as exc:
@@ -761,10 +767,41 @@ def _live_sql(alias: str, *, validity: bool = True) -> str:
     return cond
 
 
+def _hide_replaced(conn: sqlite3.Connection) -> None:
+    """From here on this connection sees only claims, decisions and policies in
+    force. A record replaced through an edge keeps its own status 'active', so
+    a query that checks the status alone would still show it."""
+    for table in ("claims", "decisions", "policies"):
+        conn.execute(
+            f"CREATE TEMP VIEW IF NOT EXISTS {table} AS SELECT t.* FROM main.{table} t"
+            f" WHERE {_live_sql('t', validity=table != 'policies')}"
+        )
+
+
 OPEN_RUN_SQL = "('planned','open','in_progress','awaiting_review','paused')"
 CLOSED_WF_SQL = (
     "('done','done_no_findings','done_with_findings','accepted','closed','cancelled','published')"
 )
+# An event x belongs to its task; without one, to its run, then to its tranche.
+_WORK_OPEN_SQL = f"""(CASE
+    WHEN x.task_id IS NOT NULL THEN EXISTS (
+        SELECT 1 FROM workflow_tasks w WHERE w.id = x.task_id AND w.status NOT IN {CLOSED_WF_SQL})
+    WHEN x.run_id IS NOT NULL THEN EXISTS (
+        SELECT 1 FROM runs w WHERE w.id = x.run_id AND w.status IN {OPEN_RUN_SQL})
+    ELSE EXISTS (
+        SELECT 1 FROM tranches w WHERE w.id = x.tranche_id AND w.status IN ('planned','open'))
+    END)"""
+# A task spec s is history only when a task points at it and every such task is closed.
+_SPEC_CLOSED_SQL = f"""(
+    SELECT COUNT(*) > 0 AND SUM(w.status NOT IN {CLOSED_WF_SQL}) = 0 FROM workflow_tasks w
+    WHERE instr(lower(replace(w.packet_path, '\\', '/')) || '/', lower(replace(s.path, 'spec.md', ''))) > 0
+       OR lower(s.path) = lower('.agent/tasks/' || w.wf_id || '/spec.md'))"""
+
+
+def _spec_is_closed(conn: sqlite3.Connection, path: str) -> bool:
+    return bool(
+        conn.execute(f"SELECT {_SPEC_CLOSED_SQL} FROM (SELECT ? AS path) s", (path,)).fetchone()[0]
+    )
 
 
 def render_startup_slice(conn: sqlite3.Connection, db_size: int = 0) -> str:
@@ -874,21 +911,32 @@ def render_startup_slice(conn: sqlite3.Connection, db_size: int = 0) -> str:
                 """
             )
         ],
-        "memgraph session-context --format json; close what is finished",
+        "memgraph session-context --only active_tranches,top_open_wf,open_runs; close what is finished",
     )
     section(
         "Latest recorded next steps", 700,
         [
-            f"- {day(ts)} {wf or run or ''} {_clip(details, 120)} | next: {_clip(step, 180)}"
-            for ts, wf, run, details, step in conn.execute(
-                """
-                SELECT oe.happened_at, wt.wf_id, r.run_id, oe.details, oe.next_action
-                FROM orchestration_events oe
-                LEFT JOIN workflow_tasks wt ON wt.id = oe.task_id
-                LEFT JOIN runs r ON r.id = oe.run_id
-                WHERE TRIM(oe.next_action) <> ''
-                ORDER BY oe.happened_at DESC, oe.id DESC LIMIT 2
-                """
+            f"- {day(ts)} {name} {_clip(details, 120)} | next: {_clip(step, 180)}"
+            # The last event of each unfinished task; of finished work only the very last
+            # event in the DB: any later one means that the work has moved on.
+            for ts, name, details, step in conn.execute(
+                f"""
+                SELECT x.happened_at, x.name, x.details, x.next_action
+                FROM (
+                    SELECT oe.*, COALESCE(wt.wf_id || ' [' || wt.status || ']', r.run_id, '') AS name,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY COALESCE('w' || oe.task_id, 'r' || oe.run_id, 't' || oe.tranche_id)
+                            ORDER BY oe.happened_at DESC, oe.id DESC) AS nth_of_work,
+                        ROW_NUMBER() OVER (ORDER BY oe.happened_at DESC, oe.id DESC) AS nth
+                    FROM orchestration_events oe
+                    LEFT JOIN workflow_tasks wt ON wt.id = oe.task_id
+                    LEFT JOIN runs r ON r.id = oe.run_id
+                ) x
+                WHERE x.nth_of_work = 1 AND ({_WORK_OPEN_SQL} OR x.nth = 1 AND x.happened_at >= ?)
+                  AND TRIM(x.next_action) NOT IN ('', 'await kickoff', 'queue first WF', 'queue first run')
+                ORDER BY x.nth LIMIT 2
+                """,
+                (now_utc() - 14 * 86400,),
             )
         ],
         "memgraph timeline --run <run_id>",
@@ -898,11 +946,11 @@ def render_startup_slice(conn: sqlite3.Connection, db_size: int = 0) -> str:
     next_wf = conn.execute("SELECT COALESCE(MAX(sequence_no),0)+1 FROM workflow_tasks").fetchone()[0]
     out.append(f"Next WF: WF-{next_wf}")
     due = sum(len(ids) for ids in prune_candidates(conn).values())
-    if due >= 200 or db_size > GITHUB_FILE_LIMIT // 2:
+    if due >= 200 or (due and db_size > GITHUB_FILE_LIMIT // 2) or db_size > GITHUB_FILE_LIMIT * 4 // 5:
         out.append(
             f"Maintenance: {due} records are past their search term, memory.db is "
-            f"{db_size / 1048576:.0f} MiB (GitHub refuses files over 100 MiB). "
-            "Preview: memgraph prune; run: memgraph prune --apply"
+            f"{db_size / 1048576:.0f} MiB (GitHub refuses files over 100 MiB). Write them out: "
+            "memgraph prune --list FILE; read every line; then: memgraph prune --apply FILE"
         )
     out.append("=== end of slice ===")
     return "\n".join(out)
@@ -910,10 +958,11 @@ def render_startup_slice(conn: sqlite3.Connection, db_size: int = 0) -> str:
 
 def cmd_session_context(args: argparse.Namespace) -> None:
     db_path = resolve_db_path()
-    if args.format == "text":
+    if args.format == "text" and not args.only:
         print(render_startup_slice(connect(db_path), db_path.stat().st_size))
         return
     conn = connect(db_path, need_vec=False)
+    _hide_replaced(conn)
     data: Dict[str, Any] = {}
 
     data["meta"] = dict(conn.execute("SELECT key, value FROM meta").fetchall())
@@ -984,14 +1033,10 @@ def cmd_session_context(args: argparse.Namespace) -> None:
     data["top_open_wf"] = [
         dict(zip(["wf_id", "sequence_no", "status", "agent_role", "title"], row))
         for row in conn.execute(
-            """
+            f"""
             SELECT wf_id, sequence_no, status, agent_role, title
             FROM workflow_tasks
-            WHERE status IN ('planned','pending','queued','assigned','kickoff',
-                             'in_progress','awaiting_review','verification',
-                             'reviewed_with_findings','findings','blocked',
-                             'blocked_for_remediation','remediation','paused',
-                             'stalled_no_artifact')
+            WHERE status NOT IN {CLOSED_WF_SQL}
             ORDER BY sequence_no ASC
             """
         )
@@ -1164,12 +1209,6 @@ def cmd_session_context(args: argparse.Namespace) -> None:
                    COALESCE(d.decided_at, d.updated_at)
             FROM decisions d
             WHERE d.status IN ('active','accepted')
-              AND NOT EXISTS (
-                SELECT 1 FROM relations inv
-                WHERE inv.target_object_id = d.object_id
-                  AND inv.relation IN ('invalidates','supersedes')
-                  AND inv.status = 'active'
-              )
             ORDER BY COALESCE(d.decided_at, d.updated_at) DESC, d.id DESC
             LIMIT 7
             """
@@ -1205,12 +1244,6 @@ def cmd_session_context(args: argparse.Namespace) -> None:
             WHERE c.status = 'active'
               AND c.claim_type IN ('fact','status','rule')
               AND e.entity_type IN ('system','project')
-              AND NOT EXISTS (
-                SELECT 1 FROM relations inv
-                WHERE inv.target_object_id = c.object_id
-                  AND inv.relation IN ('invalidates','supersedes')
-                  AND inv.status = 'active'
-              )
             ORDER BY c.recorded_at DESC, c.id DESC
             """
         )
@@ -1227,12 +1260,6 @@ def cmd_session_context(args: argparse.Namespace) -> None:
                 FROM claims
                 WHERE status = 'active'
                   AND claim_type = 'status'
-                  AND NOT EXISTS (
-                    SELECT 1 FROM relations inv
-                    WHERE inv.target_object_id = claims.object_id
-                      AND inv.relation IN ('invalidates','supersedes')
-                      AND inv.status = 'active'
-                  )
                   AND (statement LIKE '%deferred%'
                        OR statement LIKE '%next tranche%'
                        OR statement LIKE '%next phase%'
@@ -1250,12 +1277,6 @@ def cmd_session_context(args: argparse.Namespace) -> None:
                        COALESCE(decided_at, updated_at)
                 FROM decisions
                 WHERE status = 'proposed'
-                  AND NOT EXISTS (
-                    SELECT 1 FROM relations inv
-                    WHERE inv.target_object_id = decisions.object_id
-                      AND inv.relation IN ('invalidates','supersedes')
-                      AND inv.status = 'active'
-                  )
                 ORDER BY COALESCE(decided_at, updated_at) DESC, id DESC
                 """
             )
@@ -1276,12 +1297,6 @@ def cmd_session_context(args: argparse.Namespace) -> None:
             FROM claims
             WHERE status = 'active'
               AND claim_type = 'risk'
-              AND NOT EXISTS (
-                SELECT 1 FROM relations inv
-                WHERE inv.target_object_id = claims.object_id
-                  AND inv.relation IN ('invalidates','supersedes')
-                  AND inv.status = 'active'
-              )
               AND recorded_at >= unixepoch('now','-14 days')
             ORDER BY recorded_at DESC
             """
@@ -1294,6 +1309,13 @@ def cmd_session_context(args: argparse.Namespace) -> None:
         if item["view_name"] in (PROJECT_OVERVIEW_VIEW_NAME, CURRENT_STATE_VIEW_NAME):
             data["views"][item["view_name"]] = {"title": item["title"], "body": item["new_body"]}
 
+    if args.only:
+        wanted = [name.strip() for name in args.only.split(",") if name.strip()]
+        unknown = sorted(set(wanted) - set(data))
+        if unknown:
+            die(f"no such block: {', '.join(unknown)}; there are: {', '.join(data)}",
+                where="session-context", code=2)
+        data = {name: data[name] for name in wanted}
     json.dump({"ok": True, "context": data}, sys.stdout, ensure_ascii=False, indent=2)
     sys.stdout.write("\n")
 
@@ -1404,31 +1426,34 @@ def _rank_recall_scores(
 # prune: old process records leave the search index, never the database
 
 
-# Records carrying the owner's words or verdict never age out, whatever type they
-# were saved as. Deliberately wide: a kept trace costs little, a lost order a lot.
-# LIKE ignores case only for ASCII, so Cyrillic stems start at the second letter.
-_OWNER_WORDS = (
-    "%verbatim%", "%ословн%", "%owner%«%", "%ладел%«%", "%«%ладел%",
-    "%owner instruction%", "%owner order%", "%owner directive%", "%owner decision%",
-    "%owner ratif%", "%owner approv%", "%owner reject%", "%owner authoriz%", "%owner said%",
-    "%аспоряжени%ладел%", "%казани%ладел%", "%ешени%ладел%", "%риказ%ладел%",
-    "%оручени%ладел%", "%ладелец:%", "%ладелец%отклонил%", "%ладелец%утвердил%",
-    "%ладелец%одобрил%", "%ладелец%разрешил%", "%ладелец%запретил%", "%ладелец%решил%",
-    "%ладелец%велел%", "%ладелец%поручил%", "%ладелец%выбрал%",
+# A record that mentions whoever gives the orders never ages out, whatever type it
+# was saved as. Deliberately wide: a kept trace costs little, a lost order a lot.
+# A home folder in a path (/Users/name) is not a mention.
+_OWNER_RE = re.compile(
+    r"owner|(?<![/\\])user|operator|verbatim|владел|пользовател|оператор|заказчик|дословн|«", re.I
 )
 
 
 # How agents phrase a step log ("Observed result ... Next safe action ...").
-_STEP_LOG_WORDS = (
-    "%next action%", "%next safe action%", "%intended action%", "%observed result%",
-    "%verified state%", "%lifecycle result%", "%lifecycle checkpoint%", "%atomic lifecycle%",
-    "%ледующее действие%", "%ледующее безопасное действие%", "%аблюдаемый результат%",
-    "%роверенное состояние%", "%амеченное действие%",
-)
+# LIKE ignores case only for ASCII, so Cyrillic stems start at the second letter.
+_STEP_LOG_SQL = "(" + " OR ".join(f"c.statement LIKE '%{words}%'" for words in (
+    "next action", "next safe action", "intended action", "observed result",
+    "verified state", "lifecycle result", "lifecycle checkpoint", "atomic lifecycle",
+    "ледующее действие", "ледующее безопасное действие", "аблюдаемый результат",
+    "роверенное состояние", "амеченное действие",
+)) + ")"
 # Age does not tell knowledge from a trace: facts and observations leave search by
 # age only when they are step logs. meta value "off" lifts that for one project.
 KEEP_KNOWLEDGE_KEY = "prune_keep_knowledge"
-RESTORED_TAG = "restored"  # index_docs tag: brought back on purpose, never leaves by age
+# index_docs tag: kept or brought back on purpose, never leaves by age. Tags are searched,
+# so it is no natural word; "restored" is the same mark as the first version wrote it.
+KEEP_TAG = "noprune"
+_KEPT_SQL = f"(',' || i.tags || ',' LIKE '%,{KEEP_TAG},%' OR ',' || i.tags || ',' LIKE '%,restored,%')"
+
+
+_LINKED_SQL = """EXISTS (
+    SELECT 1 FROM relations r WHERE r.status = 'active'
+      AND (r.source_object_id = i.object_id OR r.target_object_id = i.object_id))"""
 
 
 def keeps_knowledge(conn: sqlite3.Connection) -> bool:
@@ -1437,81 +1462,148 @@ def keeps_knowledge(conn: sqlite3.Connection) -> bool:
 
 
 def prune_candidates(conn: sqlite3.Connection) -> Dict[str, List[int]]:
-    """Object ids that are still in search but past their term, by category."""
-    now = now_utc()
-    log_only = ("observation", "fact") if keeps_knowledge(conn) else ()
-    step_log = " AND (" + " OR ".join(["c.statement LIKE ?"] * len(_STEP_LOG_WORDS)) + ")"
-    owner = " OR ".join(["c.statement LIKE ?"] * len(_OWNER_WORDS))
-    plan: Dict[str, List[int]] = {}
+    """Object ids that are still in search but past their term, by category.
 
-    def collect(name: str, sql: str, params: Sequence[Any]) -> None:
+    One chunk stands for a whole task spec: a spec leaves and stays as a file."""
+    log_only = ("observation", "fact") if keeps_knowledge(conn) else ()
+    plan: Dict[str, List[int]] = {}
+    conn.create_function("mentions_owner", 1, lambda text: bool(_OWNER_RE.search(str(text))))
+
+    def collect(name: str, days: int, rows_sql: str) -> None:
+        """rows_sql yields object_id, ts and said: the words that may be the owner's."""
         plan[name] = [
             int(row[0])
             for row in conn.execute(
-                f"SELECT x.object_id FROM ({sql}) x JOIN index_docs i ON i.object_id = x.object_id"
-                " WHERE ',' || i.tags || ',' NOT LIKE ?",
-                [*params, f"%,{RESTORED_TAG},%"],
+                f"""
+                SELECT x.object_id FROM ({rows_sql}) x JOIN index_docs i ON i.object_id = x.object_id
+                WHERE x.ts < ? AND NOT {_KEPT_SQL} AND NOT {_LINKED_SQL} AND NOT mentions_owner(x.said)
+                """,
+                (now_utc() - days * 86400,),
             )
         ]
 
     for claim_type, days in PRUNE_CLAIM_DAYS.items():
         only_log = claim_type in log_only
         collect(
-            f"claim:{claim_type} older than {days}d" + (", step log only" if only_log else ""),
+            f"claim:{claim_type} older than {days}d" + (", step log only" if only_log else ""), days,
             f"""
-            SELECT c.object_id FROM claims c
-            WHERE c.claim_type = ? AND c.recorded_at < ? AND NOT ({owner})
-              {step_log if only_log else ""}
-              AND NOT EXISTS (
-                SELECT 1 FROM relations r WHERE r.status = 'active'
-                  AND r.source_object_id = c.object_id)
-              AND NOT EXISTS (
-                SELECT 1 FROM relations r WHERE r.status = 'active'
-                  AND r.target_object_id = c.object_id)
+            SELECT c.object_id, c.recorded_at AS ts, c.statement AS said FROM claims c
+            WHERE c.claim_type = '{claim_type}' {"AND " + _STEP_LOG_SQL if only_log else ""}
             """,
-            [claim_type, now - days * 86400, *_OWNER_WORDS, *(_STEP_LOG_WORDS if only_log else ())],
         )
-    cutoff = now - PRUNE_PROCESS_DAYS * 86400
-    open_task = f"""
-        EXISTS (SELECT 1 FROM workflow_tasks wt
-                WHERE wt.id = x.task_id AND wt.status NOT IN {CLOSED_WF_SQL})"""
+    days = PRUNE_PROCESS_DAYS
     collect(
-        f"orchestration_event older than {PRUNE_PROCESS_DAYS}d",
-        f"SELECT x.object_id FROM orchestration_events x WHERE x.happened_at < ? AND NOT {open_task}",
-        [cutoff],
-    )
-    collect(
-        f"review_gate older than {PRUNE_PROCESS_DAYS}d",
-        f"SELECT x.object_id FROM review_gates x WHERE x.created_at < ? AND NOT {open_task}",
-        [cutoff],
-    )
-    collect(
-        f"task_spec unchanged for {PRUNE_PROCESS_DAYS}d",
-        """
-        SELECT k.object_id FROM chunks k JOIN sources src ON src.id = k.source_id
-        WHERE src.source_role = 'task_spec' AND src.imported_at < ?
+        f"orchestration_event older than {days}d", days,
+        f"""
+        SELECT x.object_id, x.happened_at AS ts,
+               x.details || ' ' || x.next_action || ' ' || COALESCE(x.agent_role, '') AS said
+        FROM orchestration_events x WHERE NOT {_WORK_OPEN_SQL}
         """,
-        [cutoff],
+    )
+    collect(
+        f"review_gate older than {days}d", days,
+        f"""
+        SELECT x.object_id, x.created_at AS ts,
+               x.findings_summary || ' ' || COALESCE(x.reviewer_agent, '') AS said
+        FROM (SELECT *, NULL AS run_id, NULL AS tranche_id FROM review_gates) x
+        WHERE NOT {_WORK_OPEN_SQL}
+        """,
+    )
+    collect(
+        f"spec of a closed task, unchanged for {days}d", days,
+        f"""
+        SELECT MIN(k.object_id) AS object_id, s.imported_at AS ts, '' AS said
+        FROM sources s JOIN chunks k ON k.source_id = s.id JOIN index_docs i ON i.object_id = k.object_id
+        WHERE s.source_role = 'task_spec' AND {_SPEC_CLOSED_SQL}
+        GROUP BY s.id HAVING SUM({_KEPT_SQL} OR {_LINKED_SQL}) = 0
+        """,
     )
     return plan
 
 
-def apply_prune(conn: sqlite3.Connection, plan: Dict[str, List[int]]) -> None:
-    """Drop the search projections of the planned records in one transaction.
+def prune_lines(conn: sqlite3.Connection, ids: Iterable[int]) -> List[str]:
+    """One line per record with its whole text, oldest first, for reading before they leave."""
+    wanted = set(ids)
+    return [
+        f"#{oid} {time.strftime('%Y-%m-%d', time.gmtime(ts))} {kind}: {' '.join(str(text).split())}"
+        for oid, ts, kind, text in conn.execute(
+            """
+            SELECT object_id, recorded_at, claim_type, statement FROM claims
+            UNION ALL
+            SELECT object_id, happened_at,
+                   'event ' || event_type || COALESCE(' by ' || NULLIF(agent_role, ''), ''),
+                   details || CASE WHEN TRIM(next_action) = '' THEN '' ELSE ' | next: ' || next_action END
+            FROM orchestration_events
+            UNION ALL
+            SELECT object_id, created_at,
+                   'review ' || verdict || COALESCE(' by ' || NULLIF(reviewer_agent, ''), ''),
+                   findings_summary
+            FROM review_gates
+            UNION ALL
+            SELECT k.object_id, s.imported_at, 'spec', s.path
+            FROM chunks k JOIN sources s ON s.id = k.source_id
+            ORDER BY 2, 1
+            """
+        )
+        if oid in wanted
+    ]
+
+
+def read_prune_list(conn: sqlite3.Connection, path: str) -> Tuple[Set[int], Set[int]]:
+    """Ids to archive and ids marked `keep` in a file that prune --list wrote for this DB."""
+    cold: Set[int] = set()
+    keep: Set[int] = set()
+    read: Set[str] = set()
+    try:
+        # utf-8-sig: Windows editors add a byte-order mark
+        lines = Path(path).read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        die(f"cannot read {path}: {exc}", where="prune --apply", code=2)
+    for number, line in enumerate(lines, start=1):
+        match = re.match(r"\s*(keep\s+)?(#(\d+)\s.*)", line + " ", re.I)
+        if match:
+            (keep if match[1] else cold).add(int(match[3]))
+            read.add(" ".join(match[2].split()))
+        elif line.strip():
+            die(f"{path}, line {number} is neither '#ID …' nor 'keep #ID …'; nothing was changed",
+                where="prune --apply", code=2)
+    foreign = read - {" ".join(line.split()) for line in prune_lines(conn, cold | keep)}
+    if foreign:  # the ids of another project's list mean other records here
+        die(f"{path} was not written from this database: {min(foreign)[:100]}; nothing was changed",
+            where="prune --apply", code=2)
+    return cold - keep, keep
+
+
+def apply_prune(conn: sqlite3.Connection, cold: Iterable[int], keep: Iterable[int] = ()) -> None:
+    """Drop the search projections of the cold records and tag the kept ones, in
+    one transaction. A chunk stands for its whole file.
 
     Typed rows and chunk texts stay. memory_vec is rebuilt because vec0 does
     not return the space of deleted rows."""
     vec_ddl = conn.execute("SELECT sql FROM sqlite_master WHERE name='memory_vec'").fetchone()[0]
     try:
         conn.execute("BEGIN IMMEDIATE")
-        conn.execute("CREATE TEMP TABLE cold(id INTEGER PRIMARY KEY)")
-        conn.executemany(
-            "INSERT OR IGNORE INTO cold VALUES (?)", ((i,) for ids in plan.values() for i in ids)
+        for table, ids in (("cold", cold), ("kept", keep)):
+            conn.execute(f"CREATE TEMP TABLE {table}(id INTEGER PRIMARY KEY)")
+            conn.executemany(f"INSERT OR IGNORE INTO {table} VALUES (?)", ((i,) for i in ids))
+            conn.execute(
+                f"""
+                INSERT OR IGNORE INTO {table} SELECT object_id FROM chunks WHERE source_id IN (
+                    SELECT source_id FROM chunks WHERE object_id IN (SELECT id FROM {table}))
+                """
+            )
+        conn.execute(
+            "UPDATE index_docs SET tags = tags || ? WHERE object_id IN (SELECT id FROM kept)",
+            (f",{KEEP_TAG}",),
         )
         vectors = conn.execute(
             "SELECT rowid, embedding FROM memory_vec WHERE rowid NOT IN (SELECT id FROM cold)"
         ).fetchall()
-        conn.execute("UPDATE claims SET status='archived' WHERE object_id IN (SELECT id FROM cold)")
+        # A replaced, void or doubtful record keeps saying so in the archive.
+        conn.execute(
+            "UPDATE claims SET status='archived'"
+            " WHERE status='active' AND object_id IN (SELECT id FROM cold)"
+        )
         conn.execute(
             """
             UPDATE sources SET source_role=? WHERE id IN (
@@ -1528,6 +1620,7 @@ def apply_prune(conn: sqlite3.Connection, plan: Dict[str, List[int]]) -> None:
         conn.execute(vec_ddl)
         conn.executemany("INSERT INTO memory_vec(rowid, embedding) VALUES (?,?)", vectors)
         conn.execute("DROP TABLE cold")
+        conn.execute("DROP TABLE kept")
         conn.execute("COMMIT")
     except BaseException:
         conn.rollback()
@@ -1538,40 +1631,47 @@ def _compact(conn: sqlite3.Connection) -> None:
     try:  # space only; another open session may hold the file
         conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('optimize')")
         conn.execute("VACUUM")
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+            log("done, but another session is reading the DB and memory.db itself is not updated yet: "
+                "do not commit it before that session lets go")
     except sqlite3.OperationalError as exc:
         log(f"done, but the file was not compacted: {exc}")
 
 
-def restore_claims(conn: sqlite3.Connection, ids: Sequence[int]) -> int:
-    """Bring archived claims back into search: all of the given ids or none."""
+def restore_claims(conn: sqlite3.Connection, ids: Sequence[int]) -> Dict[str, Any]:
+    """Bring claims that left search back into it: all of the given ids or none.
+
+    Only prune's own mark is undone: a record that was replaced, void or
+    doubtful before it left comes back as such, never as an active one."""
     wanted = set(ids)
     rows = [
         row for row in conn.execute(
             """
             SELECT c.object_id, c.claim_type, c.statement, COALESCE(e.canonical_name, '')
             FROM claims c LEFT JOIN entities e ON e.object_id = c.entity_object_id
-            WHERE c.status = 'archived'
+            WHERE NOT EXISTS (SELECT 1 FROM index_docs i WHERE i.object_id = c.object_id)
             """
         ) if row[0] in wanted
     ]
     missing = sorted(wanted - {row[0] for row in rows})
     if missing:
-        die(f"not archived claims: {missing}", where="prune --restore", code=2)
+        die(f"not claims outside search: {missing}", where="prune --restore", code=2)
     docs = [_claim_projection(kind, text, entity) for _, kind, text, entity in rows]
     vectors = call_embed_batch([doc["embedding_text"] for doc in docs])
     ts = now_utc()
     try:
         conn.execute("BEGIN IMMEDIATE")
         for (oid, *_), doc, vec in zip(rows, docs, vectors):
-            doc["tags"] += f",{RESTORED_TAG}"
-            conn.execute("UPDATE claims SET status='active' WHERE object_id=?", (oid,))
+            doc["tags"] += f",{KEEP_TAG}"
+            conn.execute(
+                "UPDATE claims SET status='active' WHERE status='archived' AND object_id=?", (oid,))
             materialize(conn, int(oid), "claim", **doc, aliases="", ts=ts, precomputed_vec=vec)
         conn.execute("COMMIT")
     except BaseException:
         conn.rollback()
         raise
-    return len(rows)
+    void = _recall_retired_ids(conn, ids) | set(_recall_invalidation_sources(conn, ids))
+    return {"restored": len(rows), "no_longer_in_force": sorted(void)}
 
 
 def similar_pairs(conn: sqlite3.Connection, limit: int) -> List[Dict[str, Any]]:
@@ -1618,7 +1718,7 @@ def cmd_prune(args: argparse.Namespace) -> None:
         sys.stdout.write("\n")
         return
     if args.restore:
-        json.dump({"ok": True, "restored": restore_claims(conn, args.restore)}, sys.stdout)
+        json.dump({"ok": True, **restore_claims(conn, args.restore)}, sys.stdout)
         _compact(conn)
         sys.stdout.write("\n")
         return
@@ -1627,33 +1727,47 @@ def cmd_prune(args: argparse.Namespace) -> None:
                      (KEEP_KNOWLEDGE_KEY, args.keep_knowledge))
         conn.commit()
     plan = prune_candidates(conn)
+    due = {oid for ids in plan.values() for oid in ids}
     result: Dict[str, Any] = {
         "ok": True,
         "applied": False,
         "keep_knowledge": keeps_knowledge(conn),
-        "leaving_search": {name: len(ids) for name, ids in plan.items()},
-        "total": sum(len(ids) for ids in plan.values()),
+        "due": {name: len(ids) for name, ids in plan.items()},
+        "total": len(due),
         "in_search_before": conn.execute("SELECT COUNT(*) FROM index_docs").fetchone()[0],
         "size_mib_before": round(db_path.stat().st_size / 1048576, 1),
     }
-    if not args.apply:
-        samples = [i for ids in plan.values() for i in ids[:3]]
-        marks = ",".join("?" * len(samples))
-        result["samples"] = [
-            f"#{oid} {_clip(title, 120)}"
-            for oid, title in conn.execute(
-                f"SELECT object_id, title FROM index_docs WHERE object_id IN ({marks})", samples
-            )
-        ]
-        result["next"] = (
-            "read the samples: knowledge among them means stop; then memgraph prune --apply "
-            "(nothing is deleted: recall --archived finds it, prune --restore ID returns it)")
-    elif result["total"]:
-        apply_prune(conn, plan)
-        result["applied"] = True
-        _compact(conn)
-        result["in_search_after"] = conn.execute("SELECT COUNT(*) FROM index_docs").fetchone()[0]
-        result["size_mib_after"] = round(db_path.stat().st_size / 1048576, 1)
+    flow = (
+        "memgraph prune --list FILE writes every record that is due, in full (FILE outside the "
+        "repository); read every line; put 'keep ' before a record that a future session may need "
+        "and delete the lines you did not read; then memgraph prune --apply FILE. Nothing is "
+        "deleted from the database: recall --archived finds it, prune --restore ID returns a claim"
+    )
+    if args.list:
+        lines = prune_lines(conn, due)
+        try:
+            with open(args.list, "x", encoding="utf-8", newline="\n") as out:  # never over your marks
+                out.writelines(line + "\n" for line in lines)
+        except OSError as exc:
+            die(f"cannot write {args.list}: {exc}", where="prune --list", code=2)
+        result.update(file=args.list, lines=len(lines), characters=sum(map(len, lines)), next=flow)
+    elif args.apply is None:
+        result["next"] = flow
+    elif not args.apply:
+        die(f"--apply needs the file you have read: {flow}", where="prune --apply", code=2)
+    else:
+        cold, keep = read_prune_list(conn, args.apply)
+        listed = len(cold | keep)
+        cold &= due
+        keep &= {row[0] for row in conn.execute("SELECT object_id FROM index_docs")}
+        if cold or keep:
+            apply_prune(conn, cold, keep)
+            _compact(conn)
+        result.update(
+            applied=True, left_search=len(cold), kept=len(keep), untouched=listed - len(cold | keep),
+            in_search_after=conn.execute("SELECT COUNT(*) FROM index_docs").fetchone()[0],
+            size_mib_after=round(db_path.stat().st_size / 1048576, 1),
+        )
     json.dump(result, sys.stdout, ensure_ascii=False)
     sys.stdout.write("\n")
 
@@ -1664,7 +1778,12 @@ def archived_fact_matches(conn: sqlite3.Connection, query: str) -> int:
     if not words:
         return 0
     rows = conn.execute(
-        "SELECT statement FROM claims WHERE claim_type='fact' AND status='archived'")
+        f"""
+        SELECT c.statement FROM claims c
+        WHERE c.claim_type='fact' AND c.status NOT IN ('superseded','invalidated') AND {_live_sql("c")}
+          AND NOT EXISTS (SELECT 1 FROM index_docs i WHERE i.object_id = c.object_id)
+        """
+    )
     return sum(
         sum(word in folded for word in words) * 3 >= len(words) * 2
         for folded in (str(row[0]).casefold() for row in rows)
@@ -1674,32 +1793,40 @@ def archived_fact_matches(conn: sqlite3.Connection, query: str) -> int:
 def recall_archived(args: argparse.Namespace) -> None:
     """Word search over records without a search projection. No API call."""
     conn = connect(resolve_db_path())
-    words = [w for w in re.findall(r"\w+", args.query.casefold()) if len(w) > 2]
+    # A two-letter word counts only at the start of a word, a longer one anywhere.
+    words = [re.compile(w if len(w) > 2 else rf"\b{w}")
+             for w in re.findall(r"\w\w+", args.query.casefold())]
     rows = conn.execute(
         """
-        SELECT x.object_id, x.kind, x.ts, x.text FROM (
-            SELECT object_id, 'claim' AS kind, recorded_at AS ts, statement AS text FROM claims
+        SELECT x.object_id, x.kind, x.ts, x.text, x.status FROM (
+            SELECT object_id, 'claim' AS kind, recorded_at AS ts, statement AS text,
+                   CASE WHEN valid_until <= unixepoch() THEN 'expired' ELSE status END AS status
+            FROM claims
             UNION ALL
-            SELECT object_id, 'orchestration_event', happened_at, details || ' ' || next_action
+            SELECT object_id, 'orchestration_event', happened_at, details || ' ' || next_action, ''
             FROM orchestration_events
             UNION ALL
-            SELECT object_id, 'review_gate', created_at, findings_summary FROM review_gates
+            SELECT object_id, 'review_gate', created_at, findings_summary, '' FROM review_gates
             UNION ALL
-            SELECT object_id, 'chunk', imported_at, heading_path || ' ' || body FROM chunks
+            SELECT object_id, 'chunk', imported_at, heading_path || ' ' || body, '' FROM chunks
         ) x WHERE NOT EXISTS (SELECT 1 FROM index_docs i WHERE i.object_id = x.object_id)
         """
     ).fetchall()
     scored = []
-    for oid, kind, ts, text in rows:
+    for oid, kind, ts, text, status in rows:
         folded = str(text).casefold()
-        matched = sum(word in folded for word in words)
+        matched = sum(bool(word.search(folded)) for word in words)
         if matched:
-            scored.append((matched, int(ts), int(oid), str(kind), str(text)))
+            scored.append((matched, int(ts), int(oid), str(kind), str(text), str(status)))
     scored.sort(reverse=True)
+    scored = scored[: max(1, int(args.k))]
+    replaced = _recall_invalidation_sources(conn, [row[2] for row in scored])
     hits = [
         {"object_id": oid, "object_type": kind, "date": time.strftime("%Y-%m-%d", time.gmtime(ts)),
-         "words_matched": f"{matched}/{len(words)}", "text": _clip(text, 400)}
-        for matched, ts, oid, kind, text in scored[: max(1, int(args.k))]
+         "words_matched": f"{matched}/{len(words)}", "text": _clip(text, 400),
+         **({"status": status} if status not in ("", "active", "archived") else {}),
+         **({"invalidated_by": replaced[oid]} if oid in replaced else {})}
+        for matched, ts, oid, kind, text, status in scored
     ]
     json.dump({"ok": True, "query": args.query, "archived": True, "count": len(hits), "hits": hits},
               sys.stdout, ensure_ascii=False)
@@ -1904,7 +2031,7 @@ def cmd_policy(args: argparse.Namespace) -> None:
     frag = f"%{args.fragment}%"
     rows = conn.execute(
         """
-        SELECT policy_name, scope, status, effective_from, source_file,
+        SELECT object_id, policy_name, scope, status, effective_from, source_file,
                policy_text
         FROM policies
         WHERE policy_name LIKE ? OR policy_text LIKE ?
@@ -1912,16 +2039,20 @@ def cmd_policy(args: argparse.Namespace) -> None:
         """,
         (frag, frag),
     ).fetchall()
+    # A policy replaced through an edge keeps its own status 'active': say what holds.
+    replaced = _recall_invalidation_sources(conn, [r[0] for r in rows])
     hits = [
         {
-            "policy_name": r[0],
-            "scope": r[1],
-            "status": r[2],
-            "effective_from": r[3],
-            "source_file": r[4],
-            "policy_text": r[5],
+            "object_id": r[0],
+            "policy_name": r[1],
+            "scope": r[2],
+            "status": "superseded" if r[0] in replaced else r[3],
+            **({"invalidated_by": replaced[r[0]]} if r[0] in replaced else {}),
+            "effective_from": r[4],
+            "source_file": r[5],
+            "policy_text": r[6],
         }
-        for r in rows
+        for r in sorted(rows, key=lambda r: r[0] in replaced)
     ]
     json.dump({"ok": True, "count": len(hits), "hits": hits}, sys.stdout, ensure_ascii=False)
     sys.stdout.write("\n")
@@ -1929,6 +2060,7 @@ def cmd_policy(args: argparse.Namespace) -> None:
 
 def cmd_entity(args: argparse.Namespace) -> None:
     conn = connect(resolve_db_path())
+    _hide_replaced(conn)
     name = args.name.strip().lower()
     row = conn.execute(
         """
@@ -2096,6 +2228,9 @@ def cmd_show(args: argparse.Namespace) -> None:
         "created_at": obj_row[2],
         "updated_at": obj_row[3],
     }
+    replaced_by = _recall_invalidation_sources(conn, [obj_id])
+    if replaced_by:
+        result["invalidated_by"] = replaced_by[obj_id]
 
     typed_table = TYPED_TABLE_BY_OBJECT_TYPE.get(object_type)
     evidence_chunk_id: Optional[int] = None
@@ -3398,6 +3533,13 @@ def cmd_write_policy(args: argparse.Namespace) -> None:
     )
 
     conn = connect(resolve_db_path(), need_vec=True)
+    old = (None, None)
+    if args.retires:
+        old = conn.execute(
+            "SELECT id, policy_name FROM policies WHERE object_id=?", (args.retires,)).fetchone()
+        if old is None:
+            die(f"--retires: no policy has object_id {args.retires}; `policy <fragment>` prints it",
+                where="write-policy", code=2)
     try:
         conn.execute("BEGIN IMMEDIATE")
         obj_id = insert_object(conn, "policy", ts)
@@ -3416,7 +3558,7 @@ def cmd_write_policy(args: argparse.Namespace) -> None:
                 args.status,
                 text,
                 args.scope,
-                args.retires,
+                old[0],
                 ts,
                 ts,
             ),
@@ -3424,7 +3566,7 @@ def cmd_write_policy(args: argparse.Namespace) -> None:
         if args.retires:
             conn.execute(
                 "UPDATE policies SET status='superseded', retired_at=?, retirement_reason=? WHERE id=?",
-                (ts, args.retirement_reason or f"superseded by '{name}'", args.retires),
+                (ts, args.retirement_reason or f"superseded by '{name}'", old[0]),
             )
         materialize(
             conn,
@@ -3442,7 +3584,7 @@ def cmd_write_policy(args: argparse.Namespace) -> None:
     except Exception:
         conn.rollback()
         raise
-    json.dump({"ok": True, "object_id": obj_id, "policy_name": name}, sys.stdout)
+    json.dump({"ok": True, "object_id": obj_id, "policy_name": name, "retired": old[1]}, sys.stdout)
     sys.stdout.write("\n")
 
 
@@ -3627,6 +3769,28 @@ def _ingest_classify_source(rel_posix: str, *, external: bool = False) -> Tuple[
     if rel_posix.startswith(".agent/tasks/") and rel_posix.endswith("/spec.md"):
         return "task_spec", "task_packet"
     return "doc", "other"
+
+
+def _ingest_file_hash(path: Path) -> str:
+    return sha256_text(path.read_text(encoding="utf-8", errors="replace"))
+
+
+# Every role that ingest-docs writes or wrote.
+_INGEST_ROLES = frozenset({
+    "runtime_prompt", "evidence", "thematic_doc", "strategic_doc", "task_spec",
+    ARCHIVED_SPEC_ROLE, "doc", "external_memory_archive",
+})
+
+
+def _ingest_is_import(repo_root: Path, source_path: str, role: str, content_hash: str) -> bool:
+    """A repo source that ingest-docs never wrote: a one-off import of an older
+    memory layer, outside the managed corpus and with a role of its own.
+    ingest-docs does not prune it and verify-doc-index only counts it, until a
+    live file under its path says something else."""
+    if role in _INGEST_ROLES or _ingest_source_in_default_scope(source_path):
+        return False
+    file = repo_root / source_path
+    return not file.is_file() or _ingest_file_hash(file) == content_hash
 
 
 def _ingest_chunk_embedding_text(rel_posix: str, heading_path: str, body: str) -> str:
@@ -4317,15 +4481,18 @@ def _ingest_run_prune(
 
     A normal repo ingest never touches absolute external archive sources. An
     external archive ingest never touches repo-relative sources or a different
-    archive root. Rows are stale when the source is no longer selected (for an
+    archive root. An imported older memory layer (_ingest_is_import) stays as it
+    is. Rows are stale when the source is no longer selected (for an
     external git archive this also catches files that became untracked) or is
     missing on disk.
     """
-    rows = conn.execute("SELECT id, path FROM sources").fetchall()
+    rows = conn.execute("SELECT id, path, source_role, content_hash FROM sources").fetchall()
     missing: List[Tuple[int, str]] = []
-    for sid, path in rows:
+    for sid, path, role, content_hash in rows:
         path_text = str(path)
         if not _ingest_source_in_scope(path_text, repo_root, external_root):
+            continue
+        if external_root is None and _ingest_is_import(repo_root, path_text, str(role), content_hash):
             continue
         disk_path = Path(path_text) if Path(path_text).is_absolute() else repo_root / path_text
         gone = not disk_path.exists()
@@ -4531,8 +4698,10 @@ def cmd_ingest_docs(args: argparse.Namespace) -> None:
             and existing[2] == ARCHIVED_SPEC_ROLE
             and source_role == "task_spec"
             and existing[1] == file_hash
+            and _spec_is_closed(conn, rel_posix)
         ):
-            counters["files_archived"] += 1  # prune took it out of search; an edit brings it back
+            # prune took it out of search; an edit or a reopened task brings it back
+            counters["files_archived"] += 1
             continue
 
         if existing and (
@@ -5032,7 +5201,8 @@ def _verify_doc_index(
     In repo scope, EVERY relative source path in the DB is audited, not only
     paths inside the managed corpus: a repo source outside that corpus was
     never legitimately ingested and fails as unexpected regardless of its
-    chunk state — no tombstone leniency applies to it.
+    chunk state — no tombstone leniency applies to it. The one exception is an
+    import of an older memory layer (_ingest_is_import): imported_sources counts it.
     dirty_managed_paths (uncommitted managed files, supplied by the caller)
     is its own failure category, kept separate from stale-source reporting.
     """
@@ -5068,11 +5238,13 @@ def _verify_doc_index(
         if external_root is None
         and row["source_role"] == ARCHIVED_SPEC_ROLE
         and _ingest_classify_source(path)[0] == "task_spec"
+        and _spec_is_closed(conn, path)
     )
     active_by_path = {p: row for p, row in source_by_path.items() if p not in archived_sources}
     source_ids = [int(row["id"]) for row in active_by_path.values()]
 
     scoped_paths: Set[str] = set()
+    imported_sources = 0
     source_role_mismatches: List[str] = []
     source_category_mismatches: List[str] = []
     if external_root is not None:
@@ -5107,11 +5279,15 @@ def _verify_doc_index(
         # scoping this to _ingest_source_in_default_scope would make sources
         # smuggled in from outside the managed corpus (e.g. via a permissive
         # --paths or a resolved symlink) invisible to verification.
-        scoped_paths = {
-            str(path)
-            for (path,) in conn.execute("SELECT path FROM sources").fetchall()
-            if not Path(str(path)).is_absolute()
-        }
+        for path, role, content_hash in conn.execute(
+            "SELECT path, source_role, content_hash FROM sources"
+        ):
+            if Path(str(path)).is_absolute():
+                continue
+            if _ingest_is_import(repo_root, str(path), str(role), content_hash):
+                imported_sources += 1
+            else:
+                scoped_paths.add(str(path))
         expected_roles = {
             path: _ingest_classify_source(path)
             for path in expected
@@ -5237,6 +5413,7 @@ def _verify_doc_index(
         "missing_sources": missing_sources,
         "unexpected_sources": unexpected_sources,
         "archived_sources": archived_sources,
+        "imported_sources": imported_sources,
         "retained_evidence_sources": retained_evidence_sources,
         "retained_evidence_chunks": retained_evidence_chunks,
         "invalid_evidence_tombstones": invalid_evidence_tombstones,
@@ -5294,9 +5471,7 @@ def cmd_verify_doc_index(args: argparse.Namespace) -> None:
             _ingest_source_key(path, repo_root, external_root) for path in selected
         ]
         expected_source_hashes = {
-            _ingest_source_key(path, repo_root, external_root): sha256_text(
-                path.read_text(encoding="utf-8", errors="replace")
-            )
+            _ingest_source_key(path, repo_root, external_root): _ingest_file_hash(path)
             for path in selected
         }
     except ValueError as exc:
@@ -5356,6 +5531,8 @@ def build_parser() -> argparse.ArgumentParser:
     sc = sub.add_parser("session-context", help="Print session startup context")
     sc.add_argument("--format", choices=["text", "json"], default="text",
                     help=f"text: digest up to {SLICE_MAX_CHARS} characters (default); json: complete dump")
+    sc.add_argument("--only", metavar="BLOCK,BLOCK",
+                    help="print only these blocks of the json dump")
     sc.set_defaults(func=cmd_session_context)
 
     # recall
@@ -5569,7 +5746,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Unix epoch seconds or YYYY-MM-DD (UTC midnight)")
     wp.add_argument("--source-file", required=True)
     wp.add_argument("--text", required=True)
-    wp.add_argument("--retires", type=int, default=None)
+    wp.add_argument("--retires", type=int, default=None, metavar="OBJECT_ID",
+                    help="the policy that this one replaces: its object_id, as `policy` prints it")
     wp.add_argument("--retirement-reason", default="")
     wp.set_defaults(func=cmd_write_policy)
 
@@ -5589,17 +5767,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     pr = sub.add_parser(
         "prune",
-        help="Move records past their term out of the search index (preview unless --apply; rows are kept)",
+        help="Move records past their term out of the search index after reading them (rows are kept)",
     )
-    pr.add_argument("--apply", action="store_true", help="execute the previewed plan and compact the file")
+    pr.set_defaults(func=cmd_prune)
+    pr = pr.add_mutually_exclusive_group()
+    pr.add_argument("--keep-knowledge", choices=["on", "off"],
+                    help="on (default): of the aged facts and observations only step logs are due;"
+                         " off: all of them are; stored in this DB")
+    pr.add_argument("--list", metavar="FILE",
+                    help="write every record that is due to a new FILE, one full record per line")
+    pr.add_argument("--apply", metavar="FILE", nargs="?", const="",
+                    help="archive the records left in FILE after reading; lines starting with 'keep' never leave by age")
     pr.add_argument("--pairs", type=int, nargs="?", const=20, default=0, metavar="N",
                     help="list the N closest pairs of live decisions/rules to check for replaced ones")
-    pr.add_argument("--keep-knowledge", choices=["on", "off"],
-                    help="on (default): facts and observations leave by age only when they are step logs;"
-                         " off: all of them leave; stored in this DB")
     pr.add_argument("--restore", type=int, nargs="+", metavar="ID",
-                    help="return archived claims to search for good (age no longer takes them)")
-    pr.set_defaults(func=cmd_prune)
+                    help="return claims that left search to it for good (age no longer takes them)")
 
     idoc = sub.add_parser(
         "ingest-docs",

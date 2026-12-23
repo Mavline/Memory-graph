@@ -144,7 +144,7 @@ and update the DB through the appropriate `memgraph` write helper
 `write-claim`, etc.). Do not silently merge and do not fall back on
 markdown as authoritative.
 
-1. **Session start.** Startup integration runs `memgraph/memgraph session-context` automatically on macOS/Linux or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context` on Windows. Read-only pure SQL, no embedding call: standing rules and owner orders, recent and proposed decisions, risks of the last 14 days, unfinished work, latest next steps, next WF number, and a maintenance line when a prune is due. `--format json` is the complete dump for scripts. If startup integration is not installed, run it manually once per new session.
+1. **Session start.** Startup integration runs `memgraph/memgraph session-context` automatically on macOS/Linux or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context` on Windows. Read-only pure SQL, no embedding call: standing rules and owner orders, recent and proposed decisions, risks of the last 14 days, unfinished work, the next steps from its latest events, next WF number, and a maintenance line when a prune is due. `--format json` is the complete dump for scripts; `--only <block>,<block>` prints single blocks of it, e.g. all unfinished work: `--only active_tranches,top_open_wf,open_runs`. If startup integration is not installed, run it manually once per new session.
 2. **Before any non-trivial task.** Run `memgraph/memgraph recall "<query>"` to hybrid-search (FTS5 + vector RRF). Triggers: "implement X", "fix Y", "refactor Z", "investigate bug", "why does … behave …", "is there a policy about …". One OpenAI embedding call (~$0.000003). Skip only for pure typo fixes, formatting-only diffs, or questions that can be answered from the current packet alone.
 3. **On unclear code behavior.** Run `memgraph/memgraph recall "<symptom phrase>" --type claim,event,decision`. Surfaces prior `claim(gotcha|risk|observation)` entries.
 4. **Before opening a new WF.** Run `memgraph/memgraph next-wf` to get the next valid `sequence_no` and the expected `wf_id` string. Pure SQL.
@@ -251,7 +251,10 @@ document CONTENT retrievable by hybrid recall alongside typed records.
   `ingest-docs` removes every source that left the corpus or whose file is
   missing; with `--paths` only a source under a selected entry whose file is
   missing is pruned and every source outside the selection is kept;
-  `--no-prune` skips all pruning.
+  `--no-prune` skips all pruning. A one-off import of an older memory layer (a
+  path outside the managed corpus with a `source_role` that `ingest-docs` never
+  writes) is not a document of the corpus: it stays, unless a live file under its
+  path says something else by now.
 - Explicit owner-approved archive exception: `--external-root <git-root>`
   imports exactly that archive's git-tracked `*.md` files into the target
   repository's same DB. Source keys are absolute paths, `source_role` is
@@ -279,7 +282,8 @@ document CONTENT retrievable by hybrid recall alongside typed records.
   never disguised as a stale source. The audit covers every repo-relative
   source in the DB, not only managed paths: a repo source outside the managed
   corpus fails as unexpected regardless of its chunk state — no tombstone
-  leniency.
+  leniency. Only an imported older memory layer (see Pruning above) does not
+  fail: `imported_sources` counts it.
 - Run it per the document lifecycle above (after committing a created,
   updated, moved, or deleted document), or when recall misses content that is
   known to be committed. A no-change rerun is a no-op. Embedding is batched
@@ -324,29 +328,44 @@ Filters:
 
 Records go stale in two ways, and each has its own tool.
 
-**By age** — process traces nobody needs in search any more. `memgraph prune`
-previews; read its samples, and only if none of them is knowledge run
-`memgraph prune --apply`, which executes and compacts the file:
+**By age** — process traces nobody needs in search any more:
 
-| Leaves search | After |
+| Due to leave search | After |
 |---|---|
 | `claim` status | 30 days |
 | `claim` observation, only a step log ("observed result", "next safe action") | 30 days |
 | `claim` fact, only a step log | 90 days |
-| `orchestration_event`, `review_gate` (unless their WF is still open) | 30 days |
-| chunks of `.agent/tasks/**/spec.md` whose file did not change | 30 days |
+| `orchestration_event`, `review_gate` of closed work: its task, without one its run, then its tranche | 30 days |
+| `.agent/tasks/**/spec.md`, unchanged, every task that points at it is closed | 30 days |
 
 Never by age: rules, gotchas, risks, requirements, constraints, assumptions,
-decisions, policies, any claim with an active relation, any claim quoting the
-owner. Nothing is deleted: the row stays, `show` and `timeline` still print it,
-`recall --archived` finds it, and a normal `recall` says how many archived facts
-also match. `memgraph prune --restore <id> …` returns archived claims to search for
-good: age no longer takes them. An archived task spec returns to search when its
-file changes; `verify-doc-index` lists it in `archived_sources`.
+decisions, policies, any record with an active relation, any claim, event or
+review that mentions the owner, user or operator, any event, review or spec of
+unfinished work.
 
-`memgraph prune --keep-knowledge off` (stored in the DB) lets every aged fact and
-observation leave, not only step logs. Age does not tell knowledge from a trace:
-use it only after reading what would leave.
+Age and wording only propose: neither tells knowledge from a trace, so nothing
+leaves unread.
+
+1. `memgraph prune` — how many records are due.
+2. `memgraph prune --list FILE` — writes them to a new file (outside the
+   repository), one record per line with its whole text; a spec is one line, its
+   text is the file.
+3. Read every line. Put `keep ` before a record that a future session may need: it
+   never comes up again (a spec: until its file changes). Delete the lines you did
+   not read: they come up next time. Leave the text of a line as it is.
+4. `memgraph prune --apply FILE` — takes the lines left in the file out of search
+   and compacts the DB. It refuses a list written from another database.
+
+Nothing is deleted: the row stays, `show` and `timeline` still print it,
+`recall --archived` finds it, and a normal `recall` says how many archived facts
+also match. `memgraph prune --restore <id> …` returns claims to search for good:
+age no longer takes them; one that had been replaced or was void comes back as
+such (`no_longer_in_force`). An archived task spec returns at the next
+`ingest-docs` when its file changes or its task is reopened; `verify-doc-index`
+lists it in `archived_sources`.
+
+`memgraph prune --keep-knowledge off` (stored in the DB) puts every aged fact and
+observation on the list, not only step logs.
 
 **By meaning** — a decision or rule replaced by a later one. Age cannot tell, so
 this is a judgement: `memgraph prune --pairs [N]` lists the closest pairs of live
@@ -358,8 +377,9 @@ Where a record is simply void, write the reason and close it in one step:
 owner's newer words: such pairs, and unclear ones, go to the owner.
 
 When: the startup digest prints a `Maintenance:` line once 200 records are past
-their term or the file passes 50 MiB (GitHub refuses files over 100 MiB). Run
-the prune in that session, check the pairs, commit `.agent/memory.db`.
+their term, or fewer when the file is over 50 MiB, and always above 80 MiB
+(GitHub refuses files over 100 MiB). Go through the list in that session, check
+the pairs, commit `.agent/memory.db`.
 
 ## Cost model
 

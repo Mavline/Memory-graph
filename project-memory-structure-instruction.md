@@ -219,15 +219,23 @@ markdown/json файлов, никаких параллельных «памят
 
 Запись стареет двумя путями, и у каждого своё средство:
 
-- **По времени.** Следы процесса через месяц только мешают поиску. `memgraph prune`
-  показывает, а `memgraph prune --apply` убирает из поискового индекса статусы,
-  события, вердикты и неизменные спецификации задач старше 30 дней, а из
-  наблюдений (30 дней) и фактов (90 дней) — только журнал шагов. Возраст не
-  отличает знание от следа работы, поэтому образцы из показа читают до `--apply`.
+- **По времени.** Следы процесса через месяц только мешают поиску: статусы,
+  события, вердикты и спецификации закрытых задач старше 30 дней, а из наблюдений
+  (30 дней) и фактов (90 дней) — только журнал шагов. По возрасту никогда не
+  уходят решения, правила, риски, ловушки, требования, ограничения, события,
+  вердикты и спецификации незаконченной работы, всё, на что есть действующая
+  ссылка, и любой факт, статус, событие или вердикт, где упомянут владелец,
+  пользователь или оператор.
+  Возраст и слова только предлагают: знание от следа работы они не отличают,
+  поэтому непрочитанное из поиска не уходит. `memgraph prune --list ФАЙЛ`
+  выписывает все такие записи целиком в новый файл вне репозитория; агент читает
+  каждую строку, ставит `keep ` перед записью, которая может понадобиться будущей
+  сессии (она остаётся навсегда, спецификация — до правки её файла), удаляет
+  строки, которых не прочёл (они придут в следующий раз), и только потом выполняет
+  `memgraph prune --apply ФАЙЛ`; список из другой базы команда не примет.
   Из базы ничего не удаляется: запись видна через `show` и `recall --archived`, а
-  `memgraph prune --restore <номер>` возвращает её в поиск насовсем. По возрасту
-  никогда не уходят распоряжения владельца, решения, правила, риски, ловушки,
-  требования, ограничения и всё, на что есть действующая ссылка.
+  `memgraph prune --restore <номер>` возвращает её в поиск насовсем; отменённая
+  запись возвращается отменённой.
 - **По смыслу.** Новое решение отменяет старое. Связь `supersedes` пишется сразу,
   той же командой, что и новое решение. Пропущенные замены раз в месяц находит
   `memgraph prune --pairs`: агент закрывает очевидные пары своих записей, а
@@ -361,12 +369,15 @@ end is a violation. `recall` is semantic plus keyword: query by meaning, and nev
 treat a keyword miss as proof that nothing was recorded.
 
 **Keep it current.** When the startup slice prints `Maintenance:`, and at least
-monthly: `memgraph prune`, read its samples, `prune --apply`, then `prune --pairs`; close replaced
-agent records with a `supersedes` edge, commit `.agent/memory.db`, and pack the
-history with `git gc --prune=never`: every commit stores the whole DB file. An
-owner order is closed only by the owner's newer words: take such pairs, and
-unclear ones, to the owner. Old process records leave search but stay in the DB
-(`recall --archived`; `prune --restore <id>` returns one).
+monthly: `memgraph prune --list FILE` (a new file outside the repository); read
+every line, put `keep ` before each record that a future session may need, delete
+the lines you did not read; `memgraph prune --apply FILE`; then `prune --pairs`:
+close replaced agent records with a `supersedes` edge. Commit
+`.agent/memory.db`, and pack the history with `git gc --prune=never`: every
+commit stores the whole DB file. An owner order is closed only by the owner's
+newer words: take such pairs, and unclear ones, to the owner. Old process records
+leave search but stay in the DB (`recall --archived`; `prune --restore <id>`
+returns a claim).
 
 **Documents index.** Every create, update, move or delete of a managed document
 (`docs/**/*.md`, `AGENTS.md`, `.agent/tasks/**/spec.md`) finishes in the same work
@@ -560,7 +571,8 @@ failure cases; требуемые тесты и проверки; evidence, ко
 - `memgraph/memgraph session-context` на macOS/Linux или
   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context` на Windows в начале работы;
   срез не длиннее 6 000 символов, чтобы его целиком получили Claude, Codex и
-  Antigravity; полную выгрузку (`--format json`) в сессию не печатать;
+  Antigravity; полную выгрузку (`--format json`) в сессию не печатать, только
+  нужные блоки: `session-context --only top_open_wf,open_runs`;
 - точечный `memgraph/memgraph recall "<query>"` перед нетривиальной работой;
 - write-хелперы для decisions, claims, gotchas, workflow status, reviews,
   blockers и принятого завершения задачи;
@@ -666,11 +678,15 @@ handoff).
   управляемой области: источник вне этой области никогда не попадал в корпус
   законно и проваливает проверку как `unexpected_sources` независимо от
   состояния его фрагментов — снисхождение для надгробий на него не
-  распространяется. Грязный управляемый корпус выводится отдельным полем
+  распространяется. Исключение — разовый импорт старого слоя памяти (путь вне
+  управляемой области и роль, которую `ingest-docs` не пишет): индексация его не
+  чистит, проверка только считает в `imported_sources`, пока живой файл по этому
+  пути не говорит другое. Грязный управляемый корпус выводится отдельным полем
   `dirty_managed_paths`, а не выдаётся за stale-источник;
-- спецификация задачи, не менявшаяся 30 дней, после `prune --apply` не лежит в
-  поиске; `verify-doc-index` перечисляет такие файлы в `archived_sources` и не
-  считает их пропуском, а правка файла возвращает его в индекс;
+- спецификация, все задачи которой закрыты, через 30 дней без правок может уйти
+  из поиска (`prune --apply`); `verify-doc-index` перечисляет такие файлы в
+  `archived_sources` и не считает их пропуском, а правка файла или возобновление
+  задачи возвращает его в индекс при следующем `ingest-docs`;
 - запускать по жизненному циклу выше — после коммита созданного, изменённого,
   перемещённого или удалённого документа; прогон без изменений — no-op.
 

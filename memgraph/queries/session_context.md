@@ -12,10 +12,10 @@ Claude Code replaces hook output above 10,000 characters with a 2,000-character 
 2. Recent decisions, then proposed ones.
 3. Active risks of the last 14 days.
 4. Unfinished work: open tranches, WFs, runs.
-5. The two latest events that carry a `next_action`.
-6. Next WF number; a `Maintenance:` line when a prune is due.
+5. Next steps, two newest: the `next_action` of the last event of each unfinished task (without a task, of its run or tranche); of finished work only of the very last event in the DB, up to 14 days old.
+6. Next WF number; a `Maintenance:` line when a prune is due or the DB file is over 80 MiB.
 
-Replaced, retired and expired records are left out. `--format json` returns the complete dump, including both generated views rendered on the fly.
+Replaced, retired and expired records are left out. `--format json` returns the complete dump, including both generated views rendered on the fly; `--only <block>,<block>` prints only the named blocks of it.
 
 ## When to re-run
 

@@ -15,14 +15,14 @@ Adds a new policy row, optionally superseding an older one.
 - `--effective-from` — epoch seconds; defaults to `now`.
 - `--source-file` — the repo-relative file where the policy is defined (e.g. `CLAUDE.md`, `AGENTS.md`, `memory-bank/agents/README.md`).
 - `--text` — the full policy text.
-- `--retires <policy_id>` — optional; marks the target policy as `superseded` with `retired_at=now` and `retirement_reason=<supplied or default>`.
+- `--retires <object_id>` — optional; the `object_id` that `policy` and `recall` print; marks the target policy as `superseded` with `retired_at=now` and `retirement_reason=<supplied or default>`.
 - `--retirement-reason` — override the default reason string.
 
 ## Effect
 
 1. `BEGIN IMMEDIATE`.
 2. Insert `objects(object_type='policy')` + `policies(...)`.
-3. If `--retires`: `UPDATE policies SET status='superseded', retired_at=now, retirement_reason=? WHERE id=?`.
+3. If `--retires`: `UPDATE policies SET status='superseded', retired_at=now, retirement_reason=?` for that policy; the output names it in `retired`.
 4. Materialize `index_docs + memory_vec + embedding_meta` with:
    ```
    Policy: <name>

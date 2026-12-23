@@ -6,8 +6,8 @@ Reciprocal Rank Fusion over FTS5 (`memory_fts`) + sqlite-vec (`memory_vec` FLOAT
 
 - `:query_embedding` — JSON string of 512 floats, produced by `embed.py` (OpenAI `text-embedding-3-small`, `dimensions=512`). Passed to `vec_f32(...)`.
 - `:fts_query` — FTS5 MATCH string. The engine builds this by quoting each token and joining with `OR` to avoid tokenizer edge-cases.
-- `:top_k` — final result cap (default 10, max 50).
-- `:pool` — candidates per leg before fusion (default `:top_k * 5`, capped at 50). Vector leg uses `k = :pool` and ORDER BY distance; FTS leg uses `ORDER BY rank LIMIT :pool`.
+- `:top_k` — final result cap (`--k`, default 20, at most 4095).
+- `:pool` — candidates per leg before fusion (`:top_k * 5`, at most 4095). Vector leg uses `k = :pool` and ORDER BY distance; FTS leg uses `ORDER BY rank LIMIT :pool`.
 
 ## Fusion formula
 
@@ -19,7 +19,7 @@ Summed across both legs where the object appears. `60` is the classical RRF cons
 
 ## Returned columns
 
-`object_id`, `object_type`, `title`, truncated `summary` (240 chars), `tags`, fused `score`.
+`object_id`, `object_type`, `title`, `summary` (of a claim, its whole text), `tags`, fused `score`.
 
 Use the returned `object_id` as a pointer — to pull the full structured row, query the specific table:
 

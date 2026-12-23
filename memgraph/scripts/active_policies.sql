@@ -11,4 +11,7 @@ SELECT p.id,
        p.policy_text
   FROM policies p
  WHERE p.status IN ('active', 'locked')
+   AND NOT EXISTS (SELECT 1 FROM relations r
+                    WHERE r.target_object_id = p.object_id AND r.status = 'active'
+                      AND r.relation IN ('supersedes', 'invalidates'))
  ORDER BY p.effective_from DESC, p.id DESC;

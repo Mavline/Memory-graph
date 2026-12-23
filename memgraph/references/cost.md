@@ -36,7 +36,7 @@ Over a month of daily work: ~$0.002. Embedding calls are not a budget concern in
 
 ## Ceilings that DO matter
 
-- **Startup digest.** `session-context` never prints more than 6,000 characters (about 2,000 tokens). `--format json` is a complete dump for scripts and can exceed 100k tokens: do not print it into a session.
+- **Startup digest.** `session-context` never prints more than 6,000 characters (about 2,000 tokens). `--format json` is a complete dump for scripts and can exceed 100k tokens: in a session print only the blocks you need (`session-context --only top_open_wf,open_runs`).
 - **Provider cache is not memory.** It discounts a repeated prompt prefix for minutes to hours and carries nothing between sessions; cached tokens still fill the context window. What keeps it warm: a small steady prefix (`AGENTS.md`, the digest) and recall results appended at the end. Do not edit `AGENTS.md` to pass state, and after a long pause start a fresh session from the digest instead of resuming a huge one.
 - **Recall `--k` above 20.** Fusion is cheap but the result text will eat context. The default 20 is almost always enough; use 5-10 for a narrow question.
 - **Hot loops.** Do not embed the same query twice in a row. If you need to refine, use filters (`--type`, `--k`) on a single result set.

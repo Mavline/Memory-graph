@@ -51,7 +51,7 @@ Opened or closed a run
 Finished a review pass
    → write-review
 User explicitly locked a new policy or amended an existing one
-   → write-policy [--retires <id>]
+   → write-policy [--retires <object_id>]
 Linked two existing objects (supersedes, implements, caused_by, depends_on, …)
    → write-relation
 ```
@@ -60,7 +60,7 @@ Write cadence: write at the moment the fact appears, not in a closing batch. The
 
 ```
 session-context prints a Maintenance line
-   → prune, read its samples, then prune --apply, then prune --pairs; commit .agent/memory.db
+   → prune --list FILE, read every line and mark `keep`, then prune --apply FILE, then prune --pairs; commit .agent/memory.db
 A new decision replaces an earlier one
    → write-decision --relation supersedes --relates-to <old id>, in the same command
 ```

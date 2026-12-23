@@ -12,4 +12,8 @@ SELECT d.id,
        d.consequences
   FROM decisions d
  WHERE d.status = 'active'
+   AND (d.valid_until IS NULL OR d.valid_until > unixepoch())
+   AND NOT EXISTS (SELECT 1 FROM relations r
+                    WHERE r.target_object_id = d.object_id AND r.status = 'active'
+                      AND r.relation IN ('supersedes', 'invalidates'))
  ORDER BY d.decided_at DESC, d.id DESC;

@@ -8,8 +8,8 @@
 --                        KNN MATCH. Pass a value large enough to cover the
 --                        whole memory_vec row count when you want "all".
 --
--- The wrapper's `recall` command does the tokenization, calls
--- embed.py for :query_embedding, and runs this template. Prefer that.
+-- Prefer the wrapper's `recall`: it does the tokenization and the embedding,
+-- and leaves out replaced, retired and expired records, which this query returns.
 --
 -- If you run this file standalone: first load sqlite-vec
 --   .load /path/to/vec0.dylib

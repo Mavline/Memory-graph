@@ -15,4 +15,8 @@ SELECT c.id,
  WHERE c.status = 'active'
    AND c.claim_type IN ('gotcha', 'risk', 'observation', 'constraint')
    AND (COALESCE(:entity_name, '') = '' OR e.canonical_name = :entity_name)
+   AND (c.valid_until IS NULL OR c.valid_until > unixepoch())
+   AND NOT EXISTS (SELECT 1 FROM relations r
+                    WHERE r.target_object_id = c.object_id AND r.status = 'active'
+                      AND r.relation IN ('supersedes', 'invalidates'))
  ORDER BY c.recorded_at DESC;
