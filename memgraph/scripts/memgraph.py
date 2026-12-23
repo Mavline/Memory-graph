@@ -1449,11 +1449,21 @@ KEEP_KNOWLEDGE_KEY = "prune_keep_knowledge"
 # so it is no natural word; "restored" is the same mark as the first version wrote it.
 KEEP_TAG = "noprune"
 _KEPT_SQL = f"(',' || i.tags || ',' LIKE '%,{KEEP_TAG},%' OR ',' || i.tags || ',' LIKE '%,restored,%')"
+# First line of a prune list, then the path of the DB it was written from. The records
+# themselves do not tell two worktrees of one project apart.
+PRUNE_LIST_HEAD = "# memgraph prune list of "
 
 
 _LINKED_SQL = """EXISTS (
     SELECT 1 FROM relations r WHERE r.status = 'active'
       AND (r.source_object_id = i.object_id OR r.target_object_id = i.object_id))"""
+
+
+def _same_file(a: Any, b: Any) -> bool:
+    try:  # unlike a comparison of names, right for symlinks and letter case
+        return os.path.samefile(a, b)
+    except (OSError, ValueError):
+        return False
 
 
 def keeps_knowledge(conn: sqlite3.Connection) -> bool:
@@ -1464,7 +1474,7 @@ def keeps_knowledge(conn: sqlite3.Connection) -> bool:
 def prune_candidates(conn: sqlite3.Connection) -> Dict[str, List[int]]:
     """Object ids that are still in search but past their term, by category.
 
-    One chunk stands for a whole task spec: a spec leaves and stays as a file."""
+    A task spec is due as a file: all its sections or none."""
     log_only = ("observation", "fact") if keeps_knowledge(conn) else ()
     plan: Dict[str, List[int]] = {}
     conn.create_function("mentions_owner", 1, lambda text: bool(_OWNER_RE.search(str(text))))
@@ -1510,46 +1520,52 @@ def prune_candidates(conn: sqlite3.Connection) -> Dict[str, List[int]]:
         """,
     )
     collect(
-        f"spec of a closed task, unchanged for {days}d", days,
+        f"section of a closed task's spec, unchanged for {days}d", days,
         f"""
-        SELECT MIN(k.object_id) AS object_id, s.imported_at AS ts, '' AS said
-        FROM sources s JOIN chunks k ON k.source_id = s.id JOIN index_docs i ON i.object_id = k.object_id
-        WHERE s.source_role = 'task_spec' AND {_SPEC_CLOSED_SQL}
-        GROUP BY s.id HAVING SUM({_KEPT_SQL} OR {_LINKED_SQL}) = 0
+        SELECT k.object_id, f.imported_at AS ts, '' AS said
+        FROM sources f JOIN chunks k ON k.source_id = f.id
+        WHERE f.id IN (SELECT s.id FROM sources s WHERE s.source_role = 'task_spec' AND {_SPEC_CLOSED_SQL})
+          AND f.id NOT IN (
+            -- a section lost from the index would leave unread: ingest-docs repairs it first
+            SELECT h.source_id FROM chunks h LEFT JOIN index_docs i ON i.object_id = h.object_id
+            WHERE (i.object_id IS NULL AND h.extraction_status = 'parsed_structural')
+               OR {_KEPT_SQL} OR {_LINKED_SQL})
         """,
     )
     return plan
 
 
 def prune_lines(conn: sqlite3.Connection, ids: Iterable[int]) -> List[str]:
-    """One line per record with its whole text, oldest first, for reading before they leave."""
+    """One line per record with its whole text, oldest first, for reading before they leave.
+    A spec takes a line per section, in the order of the file."""
     wanted = set(ids)
     return [
-        f"#{oid} {time.strftime('%Y-%m-%d', time.gmtime(ts))} {kind}: {' '.join(str(text).split())}"
-        for oid, ts, kind, text in conn.execute(
+        " ".join(f"#{oid} {time.strftime('%Y-%m-%d', time.gmtime(ts))} {kind}: {text}".split())
+        for oid, ts, kind, text, *_ in conn.execute(
             """
-            SELECT object_id, recorded_at, claim_type, statement FROM claims
+            SELECT object_id, recorded_at, claim_type, statement, 0, 0 FROM claims
             UNION ALL
             SELECT object_id, happened_at,
                    'event ' || event_type || COALESCE(' by ' || NULLIF(agent_role, ''), ''),
-                   details || CASE WHEN TRIM(next_action) = '' THEN '' ELSE ' | next: ' || next_action END
+                   details || CASE WHEN TRIM(next_action) = '' THEN '' ELSE ' | next: ' || next_action END, 0, 0
             FROM orchestration_events
             UNION ALL
             SELECT object_id, created_at,
                    'review ' || verdict || COALESCE(' by ' || NULLIF(reviewer_agent, ''), ''),
-                   findings_summary
+                   findings_summary, 0, 0
             FROM review_gates
             UNION ALL
-            SELECT k.object_id, s.imported_at, 'spec', s.path
+            SELECT k.object_id, s.imported_at, 'spec ' || s.path || ' § ' || k.heading_path, k.body,
+                   s.id, k.chunk_order
             FROM chunks k JOIN sources s ON s.id = k.source_id
-            ORDER BY 2, 1
+            ORDER BY 2, 5, 6, 1
             """
         )
         if oid in wanted
     ]
 
 
-def read_prune_list(conn: sqlite3.Connection, path: str) -> Tuple[Set[int], Set[int]]:
+def read_prune_list(conn: sqlite3.Connection, path: str, db_path: Path) -> Tuple[Set[int], Set[int]]:
     """Ids to archive and ids marked `keep` in a file that prune --list wrote for this DB."""
     cold: Set[int] = set()
     keep: Set[int] = set()
@@ -1559,18 +1575,25 @@ def read_prune_list(conn: sqlite3.Connection, path: str) -> Tuple[Set[int], Set[
         lines = Path(path).read_text(encoding="utf-8-sig").splitlines()
     except (OSError, UnicodeDecodeError) as exc:
         die(f"cannot read {path}: {exc}", where="prune --apply", code=2)
+    # Two parts joined again hold the head twice.
+    heads = [line[len(PRUNE_LIST_HEAD):].strip() for line in lines if line.startswith(PRUNE_LIST_HEAD)]
+    if not heads or not all(_same_file(head, db_path) for head in heads):
+        die(f"{path} was written from {heads or 'no named database'}, this one is {db_path}; "
+            "write the list again here with prune --list; nothing was changed",
+            where="prune --apply", code=2)
     for number, line in enumerate(lines, start=1):
         match = re.match(r"\s*(keep\s+)?(#(\d+)\s.*)", line + " ", re.I)
         if match:
             (keep if match[1] else cold).add(int(match[3]))
             read.add(" ".join(match[2].split()))
-        elif line.strip():
+        elif line.strip() and not line.startswith(PRUNE_LIST_HEAD):
             die(f"{path}, line {number} is neither '#ID …' nor 'keep #ID …'; nothing was changed",
                 where="prune --apply", code=2)
-    foreign = read - {" ".join(line.split()) for line in prune_lines(conn, cold | keep)}
-    if foreign:  # the ids of another project's list mean other records here
-        die(f"{path} was not written from this database: {min(foreign)[:100]}; nothing was changed",
-            where="prune --apply", code=2)
+    changed = read - {" ".join(line.split()) for line in prune_lines(conn, cold | keep)}
+    if changed:  # what was read is not what would leave
+        die(f"{path}: the database does not hold these records as written there: "
+            f"{sorted(int(line[1:].split()[0]) for line in changed)}; delete their lines or write the "
+            "list again; nothing was changed", where="prune --apply", code=2)
     return cold - keep, keep
 
 
@@ -1638,40 +1661,65 @@ def _compact(conn: sqlite3.Connection) -> None:
         log(f"done, but the file was not compacted: {exc}")
 
 
-def restore_claims(conn: sqlite3.Connection, ids: Sequence[int]) -> Dict[str, Any]:
-    """Bring claims that left search back into it: all of the given ids or none.
+def _event_projection(event_type: str, work: str, details: str, next_action: str) -> Dict[str, str]:
+    text = details + (f" | next: {next_action}" if next_action.strip() else "")
+    return {
+        "title": f"{event_type} {work}".strip(),
+        "summary": text,
+        "body": text,
+        "tags": event_type,
+        "embedding_text": compose_embedding_text(
+            [("Event", event_type), ("Work", work), ("Note", details), ("Next", next_action)]
+        ),
+    }
+
+
+def restore_records(conn: sqlite3.Connection, ids: Sequence[int]) -> Dict[str, Any]:
+    """Bring claims, events and reviews that left search back into it: all of the given ids or none.
 
     Only prune's own mark is undone: a record that was replaced, void or
     doubtful before it left comes back as such, never as an active one."""
     wanted = set(ids)
-    rows = [
-        row for row in conn.execute(
-            """
-            SELECT c.object_id, c.claim_type, c.statement, COALESCE(e.canonical_name, '')
-            FROM claims c LEFT JOIN entities e ON e.object_id = c.entity_object_id
-            WHERE NOT EXISTS (SELECT 1 FROM index_docs i WHERE i.object_id = c.object_id)
-            """
-        ) if row[0] in wanted
-    ]
-    missing = sorted(wanted - {row[0] for row in rows})
+    found = {
+        int(oid): (kind, project(*row))
+        for kind, project, rows_sql in (
+            ("claim", _claim_projection,
+             "SELECT x.object_id, x.claim_type, x.statement, COALESCE(e.canonical_name, '')"
+             " FROM claims x LEFT JOIN entities e ON e.object_id = x.entity_object_id"),
+            ("orchestration_event", _event_projection,
+             "SELECT x.object_id, x.event_type, COALESCE(t.wf_id, r.run_id, n.tranche_name, ''),"
+             " x.details, x.next_action FROM orchestration_events x"
+             " LEFT JOIN workflow_tasks t ON t.id = x.task_id LEFT JOIN runs r ON r.id = x.run_id"
+             " LEFT JOIN tranches n ON n.id = x.tranche_id"),
+            ("review_gate", _review_projection,
+             "SELECT x.object_id, x.review_type, t.wf_id, x.verdict, x.findings_count, x.findings_summary"
+             " FROM review_gates x JOIN workflow_tasks t ON t.id = x.task_id"),
+        )
+        for oid, *row in conn.execute(
+            f"{rows_sql} WHERE NOT EXISTS (SELECT 1 FROM index_docs i WHERE i.object_id = x.object_id)"
+        )
+        if oid in wanted
+    }
+    missing = sorted(wanted - found.keys())
     if missing:
-        die(f"not claims outside search: {missing}", where="prune --restore", code=2)
-    docs = [_claim_projection(kind, text, entity) for _, kind, text, entity in rows]
-    vectors = call_embed_batch([doc["embedding_text"] for doc in docs])
+        die(f"not claims, events or reviews outside search: {missing}; nothing was changed "
+            "(a task spec returns with ingest-docs once its file changes or its task is reopened)",
+            where="prune --restore", code=2)
+    vectors = call_embed_batch([doc["embedding_text"] for _, doc in found.values()])
     ts = now_utc()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        for (oid, *_), doc, vec in zip(rows, docs, vectors):
+        for (oid, (kind, doc)), vec in zip(found.items(), vectors):
             doc["tags"] += f",{KEEP_TAG}"
             conn.execute(
                 "UPDATE claims SET status='active' WHERE status='archived' AND object_id=?", (oid,))
-            materialize(conn, int(oid), "claim", **doc, aliases="", ts=ts, precomputed_vec=vec)
+            materialize(conn, oid, kind, **doc, aliases="", ts=ts, precomputed_vec=vec)
         conn.execute("COMMIT")
     except BaseException:
         conn.rollback()
         raise
     void = _recall_retired_ids(conn, ids) | set(_recall_invalidation_sources(conn, ids))
-    return {"restored": len(rows), "no_longer_in_force": sorted(void)}
+    return {"restored": len(found), "no_longer_in_force": sorted(void)}
 
 
 def similar_pairs(conn: sqlite3.Connection, limit: int) -> List[Dict[str, Any]]:
@@ -1718,7 +1766,7 @@ def cmd_prune(args: argparse.Namespace) -> None:
         sys.stdout.write("\n")
         return
     if args.restore:
-        json.dump({"ok": True, **restore_claims(conn, args.restore)}, sys.stdout)
+        json.dump({"ok": True, **restore_records(conn, args.restore)}, sys.stdout)
         _compact(conn)
         sys.stdout.write("\n")
         return
@@ -1738,16 +1786,25 @@ def cmd_prune(args: argparse.Namespace) -> None:
         "size_mib_before": round(db_path.stat().st_size / 1048576, 1),
     }
     flow = (
-        "memgraph prune --list FILE writes every record that is due, in full (FILE outside the "
+        "memgraph prune --list FILE writes every record that is due, in full (FILE outside any "
         "repository); read every line; put 'keep ' before a record that a future session may need "
-        "and delete the lines you did not read; then memgraph prune --apply FILE. Nothing is "
-        "deleted from the database: recall --archived finds it, prune --restore ID returns a claim"
+        "and delete the lines you did not read, but not the first one: it names this database, and "
+        "every part of a split list needs it; then memgraph prune --apply FILE. Nothing is deleted "
+        "from the database: recall --archived finds it, prune --restore ID returns a claim, an "
+        "event or a review"
     )
     if args.list:
+        root = target_repo_root()
+        folder = Path(os.path.realpath(args.list)).parent
+        # Git answers for every tree: this one may be a worktree inside the main repository.
+        if (any(_same_file(parent, root) for parent in (folder, *folder.parents))
+                or _ingest_git_toplevel(folder)):
+            die(f"{args.list} is inside a repository, where it could be committed; "
+                "name a file outside it", where="prune --list", code=2)
         lines = prune_lines(conn, due)
         try:
             with open(args.list, "x", encoding="utf-8", newline="\n") as out:  # never over your marks
-                out.writelines(line + "\n" for line in lines)
+                out.writelines(line + "\n" for line in [f"{PRUNE_LIST_HEAD}{db_path}", *lines])
         except OSError as exc:
             die(f"cannot write {args.list}: {exc}", where="prune --list", code=2)
         result.update(file=args.list, lines=len(lines), characters=sum(map(len, lines)), next=flow)
@@ -1756,9 +1813,13 @@ def cmd_prune(args: argparse.Namespace) -> None:
     elif not args.apply:
         die(f"--apply needs the file you have read: {flow}", where="prune --apply", code=2)
     else:
-        cold, keep = read_prune_list(conn, args.apply)
+        cold, keep = read_prune_list(conn, args.apply, db_path)
         listed = len(cold | keep)
         cold &= due
+        # A spec leaves as a file: one section not read or kept holds all of it.
+        source = dict(conn.execute("SELECT object_id, source_id FROM chunks"))
+        held = {source[oid] for oid in due - cold if oid in source}
+        cold = {oid for oid in cold if source.get(oid) not in held}
         keep &= {row[0] for row in conn.execute("SELECT object_id FROM index_docs")}
         if cold or keep:
             apply_prune(conn, cold, keep)
@@ -3453,6 +3514,21 @@ def cmd_current_tranches(args: argparse.Namespace) -> None:
     sys.stdout.write("\n".join(out) + "\n")
 
 
+def _review_projection(
+    review_type: str, wf_id: str, verdict: str, findings: int, summary: str
+) -> Dict[str, str]:
+    return {
+        "title": f"review {review_type} {wf_id} {verdict}",
+        "summary": summary,
+        "body": summary,
+        "tags": f"verdict:{verdict},type:{review_type}",
+        "embedding_text": compose_embedding_text(
+            [("Review", review_type), ("WF", wf_id), ("Verdict", verdict),
+             ("Findings", str(findings)), ("Summary", summary)]
+        ),
+    }
+
+
 def cmd_write_review(args: argparse.Namespace) -> None:
     ts = now_utc()
     conn = connect(resolve_db_path(), need_vec=True)
@@ -3463,16 +3539,6 @@ def cmd_write_review(args: argparse.Namespace) -> None:
     if not row:
         die(f"workflow_task '{args.wf}' not found", where="write-review", code=2)
     wf_db_id = int(row[0])
-
-    embedding_text = compose_embedding_text(
-        [
-            ("Review", args.type),
-            ("WF", args.wf),
-            ("Verdict", args.verdict),
-            ("Findings", str(args.findings)),
-            ("Summary", args.summary or ""),
-        ]
-    )
 
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -3500,12 +3566,8 @@ def cmd_write_review(args: argparse.Namespace) -> None:
             conn,
             obj_id,
             "review_gate",
-            title=f"review {args.type} {args.wf} {args.verdict}",
-            summary=args.summary or "",
-            body=args.summary or "",
-            tags=f"verdict:{args.verdict},type:{args.type}",
+            **_review_projection(args.type, args.wf, args.verdict, args.findings, args.summary or ""),
             aliases="",
-            embedding_text=embedding_text,
             ts=ts,
         )
         conn.execute("COMMIT")
@@ -4889,6 +4951,10 @@ def cmd_ingest_docs(args: argparse.Namespace) -> None:
             ts = now_utc()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                was_kept = conn.execute(
+                    "SELECT 1 FROM chunks k JOIN index_docs i ON i.object_id = k.object_id"
+                    f" WHERE k.source_id=? AND {_KEPT_SQL} LIMIT 1", (source_id,)
+                ).fetchone()
                 for idx, row_id, _obj_id in reused:
                     conn.execute(
                         "UPDATE chunks SET chunk_order=?, imported_at=? WHERE id=?",
@@ -4921,6 +4987,14 @@ def cmd_ingest_docs(args: argparse.Namespace) -> None:
                         detected_date=detected_date,
                         vec=vec,
                         ts=ts,
+                    )
+                if was_kept:
+                    # `keep` stands for the file as it was read: a repair holds it, an edit ends it.
+                    conn.execute(
+                        "UPDATE index_docs SET tags=? WHERE object_id IN (SELECT object_id FROM chunks"
+                        " WHERE source_id=? AND extraction_status='parsed_structural')",
+                        (_ingest_chunk_tags(rel_posix, source_category)
+                         + (f",{KEEP_TAG}" if existing[1] == file_hash else ""), source_id),
                     )
                 conn.execute(
                     "UPDATE sources SET content_hash=?, imported_at=? WHERE id=?",
@@ -5775,13 +5849,13 @@ def build_parser() -> argparse.ArgumentParser:
                     help="on (default): of the aged facts and observations only step logs are due;"
                          " off: all of them are; stored in this DB")
     pr.add_argument("--list", metavar="FILE",
-                    help="write every record that is due to a new FILE, one full record per line")
+                    help="write every record that is due, one full record per line, to a new FILE outside any repository")
     pr.add_argument("--apply", metavar="FILE", nargs="?", const="",
                     help="archive the records left in FILE after reading; lines starting with 'keep' never leave by age")
     pr.add_argument("--pairs", type=int, nargs="?", const=20, default=0, metavar="N",
                     help="list the N closest pairs of live decisions/rules to check for replaced ones")
     pr.add_argument("--restore", type=int, nargs="+", metavar="ID",
-                    help="return claims that left search to it for good (age no longer takes them)")
+                    help="return claims, events and reviews that left search to it for good (age no longer takes them)")
 
     idoc = sub.add_parser(
         "ingest-docs",

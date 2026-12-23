@@ -347,20 +347,23 @@ Age and wording only propose: neither tells knowledge from a trace, so nothing
 leaves unread.
 
 1. `memgraph prune` — how many records are due.
-2. `memgraph prune --list FILE` — writes them to a new file (outside the
-   repository), one record per line with its whole text; a spec is one line, its
-   text is the file.
+2. `memgraph prune --list FILE` — writes them to a new file (outside any
+   repository, a path inside one is refused), one record per line with its whole
+   text; a spec takes one line per section. The first line names the database.
 3. Read every line. Put `keep ` before a record that a future session may need: it
    never comes up again (a spec: until its file changes). Delete the lines you did
-   not read: they come up next time. Leave the text of a line as it is.
+   not read: they come up next time. Leave the text of a line and the first line as
+   they are; every part of a split list needs that first line.
 4. `memgraph prune --apply FILE` — takes the lines left in the file out of search
-   and compacts the DB. It refuses a list written from another database.
+   and compacts the DB. A spec leaves only when all its lines are left. A list of
+   another database, a second worktree included, is refused, and so is a line that
+   no longer matches its record.
 
 Nothing is deleted: the row stays, `show` and `timeline` still print it,
 `recall --archived` finds it, and a normal `recall` says how many archived facts
-also match. `memgraph prune --restore <id> …` returns claims to search for good:
-age no longer takes them; one that had been replaced or was void comes back as
-such (`no_longer_in_force`). An archived task spec returns at the next
+also match. `memgraph prune --restore <id> …` returns claims, events and reviews to
+search for good: age no longer takes them; one that had been replaced or was void
+comes back as such (`no_longer_in_force`). An archived task spec returns at the next
 `ingest-docs` when its file changes or its task is reopened; `verify-doc-index`
 lists it in `archived_sources`.
 

@@ -1,7 +1,9 @@
 """Startup slice, pruning and retired-record rules on the canonical schema."""
 from __future__ import annotations
 
+import os
 import sqlite3
+import tempfile
 import time
 from pathlib import Path
 from unittest import mock
@@ -20,6 +22,9 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         # Like vec0, the stand-in must keep its rowids across VACUUM.
         self.db.execute("DROP TABLE memory_vec")
         self.db.execute("CREATE TABLE memory_vec(rowid INTEGER PRIMARY KEY, embedding TEXT)")
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        self.lists = Path(outside.name).resolve()
 
     def _object(self, kind: str, text: str, ts: int) -> int:
         oid = MEMGRAPH.insert_object(self.db, kind, ts)
@@ -85,12 +90,30 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
             " created_at) VALUES (?,?,'lead_review','pass',?,?)", (oid, task, summary, ts))
         return oid
 
+    def _list(self) -> Path:
+        path = self.lists / f"due-{len(list(self.lists.glob('due-*')))}.txt"
+        self._run_cli("prune", "--list", str(path))
+        return path
+
     def _prune_all(self, edit=lambda text: text):
         """The whole flow: write the list, 'read' it (edit), apply it."""
-        path = self.repo / f"due-{len(list(self.repo.glob('due-*')))}.txt"
-        self._run_cli("prune", "--list", str(path))
+        path = self._list()
         path.write_text(edit(path.read_text(encoding="utf-8")), encoding="utf-8")
         return self._run_cli("prune", "--apply", str(path))
+
+    def _closed_spec(self, text: str) -> str:
+        """A committed, indexed spec of a closed task, 40 days without an edit."""
+        _git(self.repo, "init", "-q")
+        spec = ".agent/tasks/WF-1/spec.md"
+        self._write(spec, text)
+        self._commit_all()
+        self._run_cli("ingest-docs")
+        self._task("WF-1", "done")
+        self._age_sources()
+        return spec
+
+    def _age_sources(self) -> None:
+        self.db.execute("UPDATE sources SET imported_at = ?", (self.now - 40 * DAY,))
 
     def _in_search(self, oid: int) -> bool:
         return bool(
@@ -273,32 +296,87 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         unread = self._claim("status", "не прочитано", 60)
 
         self.assertIn("--list FILE", self._run_cli_expect_exit("prune", "--apply")[0]["error"])
-        path = self.repo / "due.txt"
-        self._run_cli("prune", "--list", str(path))
-        lines = path.read_text(encoding="utf-8").splitlines()
+        path = self._list()
+        head, *lines = path.read_text(encoding="utf-8").splitlines()
         self.assertEqual([line.split()[0] for line in lines], [f"#{i}" for i in (gone, keep, unread)])
         self.assertTrue(lines[0].endswith("status: очередь пуста"))
         self._run_cli_expect_exit("prune", "--list", str(path))  # never over the reader's marks
 
-        path.write_text(f"{lines[0]}\nзаметка читателя\n", encoding="utf-8")
-        self._run_cli_expect_exit("prune", "--apply", str(path))
+        path.write_text(f"{head}\n{lines[0]}\nзаметка читателя\n", encoding="utf-8")
+        self.assertIn("line 3 is neither", self._run_cli_expect_exit("prune", "--apply", str(path))[0]["error"])
         self.assertTrue(self._in_search(gone))
 
-        path.write_text(f"{lines[0]}\n{lines[1].replace('Telnyx', 'Twilio')}\n", encoding="utf-8")
+        path.write_text(f"{head}\n{lines[0]}\n{lines[1].replace('Telnyx', 'Twilio')}\n", encoding="utf-8")
         error = self._run_cli_expect_exit("prune", "--apply", str(path))[0]["error"]
-        self.assertIn("not written from this database", error)  # another project's list
+        self.assertIn(f"as written there: [{keep}]", error)  # not the text that was read
         self.assertTrue(self._in_search(gone))
 
-        path.write_text(f"\ufeff{lines[0]}\r\nkeep {lines[1]}\r\n", encoding="utf-8")
+        path.write_text(f"\ufeff{head}\r\n{lines[0]}\r\nkeep {lines[1]}\r\n", encoding="utf-8")
         done = self._run_cli("prune", "--apply", str(path))
         self.assertEqual((done["left_search"], done["kept"], done["untouched"]), (1, 1, 0))
         self.assertEqual([self._in_search(i) for i in (gone, keep, unread)], [False, True, True])
         # Read once, kept for good; the unread one is due again.
         self.assertEqual(self._run_cli("prune")["total"], 1)
 
-        path.write_text(f"keep {lines[0]}\n", encoding="utf-8")  # too late: only --restore returns it
+        path.write_text(f"{head}\nkeep {lines[0]}\n", encoding="utf-8")  # too late: only --restore returns it
         done = self._run_cli("prune", "--apply", str(path))
         self.assertEqual((done["kept"], done["untouched"]), (0, 1))
+
+    def test_what_is_no_longer_due_stays_and_keep_wins(self) -> None:
+        linked, doubted, gone = (self._claim("status", text, 60) for text in ("a", "b", "c"))
+        path = self._list()
+        lines = path.read_text(encoding="utf-8").splitlines()
+        path.write_text("\n".join([*lines, f"keep {lines[2]}"]), encoding="utf-8")
+        MEMGRAPH.add_relation(self.db, self._decision("d"), "relates_to", linked)  # after the list
+
+        done = self._run_cli("prune", "--apply", str(path))
+
+        self.assertEqual((done["left_search"], done["kept"], done["untouched"]), (1, 1, 1))
+        self.assertEqual([self._in_search(i) for i in (linked, doubted, gone)], [True, True, False])
+
+    def test_a_list_of_another_database_is_refused(self) -> None:
+        old = self._claim("status", "очередь пуста", 60)
+        # a second worktree: the same records under the same numbers
+        copy = self.lists / "worktree" / ".agent" / "memory.db"
+        copy.parent.mkdir(parents=True)
+        self.db.execute("VACUUM INTO ?", (str(copy),))
+        with mock.patch.dict(os.environ, {"MEMGRAPH_REPO_ROOT": str(self.lists / "worktree")}):
+            theirs = self._list()
+        mine = self._list()
+        head, line = mine.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(line, theirs.read_text(encoding="utf-8").splitlines()[1])
+
+        for text in (theirs.read_text(encoding="utf-8"), f"{line}\n",
+                     mine.read_text(encoding="utf-8") + theirs.read_text(encoding="utf-8")):
+            theirs.write_text(text, encoding="utf-8")
+            error = self._run_cli_expect_exit("prune", "--apply", str(theirs))[0]["error"]
+            self.assertIn("write the list again", error)
+            self.assertTrue(self._in_search(old))
+
+        mine.write_text(f"{head}\n{line}\n{head}\n", encoding="utf-8")  # two parts joined again
+        self.assertEqual(self._run_cli("prune", "--apply", str(mine))["left_search"], 1)
+
+    def _list_refused(self, path: Path) -> None:
+        error = self._run_cli_expect_exit("prune", "--list", str(path))[0]["error"]
+        self.assertIn("inside a repository", error)
+        self.assertFalse(path.exists())
+
+    def test_the_list_is_never_written_into_the_repository(self) -> None:
+        for folder in (self.repo, self.repo / ".agent", self.lists / ".." / self.repo.name):
+            self._list_refused(folder / "due.txt")
+        other_case = Path(str(self.repo).swapcase())
+        if other_case.exists():  # the same folder on macOS and Windows
+            self._list_refused(other_case / "due.txt")
+        self._symlink_at(self.lists / "link", str(self.repo / ".agent"), target_is_directory=True)
+        self._list_refused(self.lists / "link" / "due.txt")
+
+    def test_a_worktree_inside_the_main_repository_writes_no_list_there(self) -> None:
+        _git(self.repo, "init", "-q")
+        worktree = self.repo / ".claude" / "worktrees" / "w1"
+        (worktree / ".agent").mkdir(parents=True)
+        self.db.execute("VACUUM INTO ?", (str(worktree / ".agent" / "memory.db"),))
+        with mock.patch.dict(os.environ, {"MEMGRAPH_REPO_ROOT": str(worktree)}):
+            self._list_refused(self.repo / "due.txt")
 
     def test_a_record_that_mentions_the_owner_never_leaves(self) -> None:
         task = self._task("WF-1", "accepted")
@@ -335,7 +413,7 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         specs = {name: f".agent/tasks/{name}/spec.md"
                  for name in ("WF-1", "WF-2", "both", "folder", "loose")}
         for path in specs.values():
-            self._write(path, "# Task\n\nBody.\n\n# More\n\nBody.\n")
+            self._write(path, "# Task\n\nBody.\n\n# More\u2028words\n\nBody.\n")
         self._commit_all()
         self._run_cli("ingest-docs")
         self.db.execute("UPDATE sources SET imported_at = imported_at - ?", (40 * DAY,))
@@ -345,7 +423,7 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         self._task("WF-4", "done", specs["both"])
         self._task("WF-5", "paused", ".agent/tasks/both/")
 
-        self.assertEqual(self._prune_all()["left_search"], 2)  # a line per spec, all its chunks
+        self.assertEqual(self._prune_all()["left_search"], 4)  # two specs of two sections
         verify = self._run_cli("verify-doc-index")
         self.assertEqual((verify["ok"], verify["archived_sources"]),
                          (True, [specs["WF-2"], specs["folder"]]))
@@ -357,19 +435,109 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         verify = self._run_cli("verify-doc-index")
         self.assertEqual((verify["ok"], verify["active_chunks"]), (True, 8))
 
-    def test_a_kept_spec_stays_whole(self) -> None:
-        _git(self.repo, "init", "-q")
-        self._write(".agent/tasks/WF-1/spec.md", "# A\n\nBody.\n\n# B\n\nBody.\n")
+    def test_a_spec_is_listed_in_full_and_leaves_only_when_all_of_it_was_read(self) -> None:
+        spec = self._closed_spec("# A\n\nПервый абзац.\n\n- второй\n\n# B\n\nТретий.\n")
+        self._write(spec, "# A\n\nПервый абзац изменён.\n\n- второй\n\n# B\n\nТретий.\n")
         self._commit_all()
-        self._run_cli("ingest-docs")
-        self.db.execute("UPDATE sources SET imported_at = imported_at - ?", (40 * DAY,))
-        self._task("WF-1", "done")
+        self._run_cli("ingest-docs")  # section A now has the higher number
+        self._age_sources()
 
-        done = self._prune_all(lambda text: "keep " + text)
+        section = self.db.execute("SELECT object_id FROM chunks WHERE heading_path='B'").fetchone()[0]
+        MEMGRAPH.add_relation(self.db, self._decision("d"), "relates_to", section)
+        self.assertEqual(self._run_cli("prune")["total"], 0)  # a section in use holds the whole file
+        self.db.execute("UPDATE relations SET status='retracted'")
+
+        path = self._list()
+        head, *lines = path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual([line.split(": ", 1)[1] for line in lines],
+                         ["Первый абзац изменён. - второй", "Третий."])
+        self.assertTrue(all(f" spec {spec} § " in line for line in lines))
+        self.assertEqual(self._run_cli("prune")["total"], len(lines))
+
+        path.write_text(f"{head}\n{lines[1]}\n", encoding="utf-8")  # section A was not read
+        done = self._run_cli("prune", "--apply", str(path))
+        self.assertEqual((done["left_search"], done["untouched"]), (0, 1))
+        self.assertEqual(self._run_cli("verify-doc-index")["active_chunks"], 2)
+
+        path.write_text("\n".join([head, *lines]), encoding="utf-8")
+        self.assertEqual(self._run_cli("prune", "--apply", str(path))["left_search"], 2)
+
+    def test_a_spec_with_a_hole_in_its_index_waits_for_the_repair(self) -> None:
+        spec = self._closed_spec("# A\n\nBody.\n\n# B\n\nBody.\n\n# C\n\nBody.\n")
+        section = dict(self.db.execute("SELECT heading_path, object_id FROM chunks"))
+        MEMGRAPH.add_relation(self.db, self._decision("d"), "relates_to", section["C"])
+        self.db.execute("UPDATE relations SET status='retracted'")
+        self._write(spec, "# A\n\nBody.\n\n# B\n\nBody.\n")
+        self._commit_all()
+        self._run_cli("ingest-docs")  # C is out of the file and of search, only its evidence row stays
+        self._age_sources()
+        self.assertEqual(self._run_cli("prune")["total"], 2)
+
+        self.db.execute("DELETE FROM index_docs WHERE object_id=?", (section["B"],))
+        self.assertEqual(self._run_cli("prune")["total"], 0)  # B would leave unread
+        self.assertEqual(self._run_cli("ingest-docs")["chunks_repaired"], 1)
+        self._age_sources()
+        self.assertEqual(self._run_cli("prune")["total"], 2)
+
+    def test_a_kept_spec_stays_whole_until_its_file_changes(self) -> None:
+        spec = self._closed_spec("# A\n\nBody.\n\n# B\n\nBody.\n")
+
+        done = self._prune_all(lambda text: text.replace("\n#", "\nkeep #", 1))
 
         self.assertEqual((done["left_search"], done["kept"]), (0, 1))
         self.assertEqual(self._run_cli("prune")["total"], 0)
         self.assertEqual(self._run_cli("verify-doc-index")["active_chunks"], 2)
+
+        self.db.execute("UPDATE index_docs SET tags='' WHERE object_id=(SELECT MAX(object_id) FROM chunks)")
+        self.assertEqual(self._run_cli("prune")["total"], 0)  # the mark on one section holds the file
+
+        # a repair of the index is no edit: the mark holds
+        self.db.execute("DELETE FROM embedding_meta WHERE object_id IN (SELECT object_id FROM chunks)")
+        self.assertEqual(self._run_cli("ingest-docs")["chunks_repaired"], 2)
+        self._age_sources()
+        self.assertEqual(self._run_cli("prune")["total"], 0)
+
+        # an edit of one section makes the file a text that nobody has read
+        self._write(spec, "# A\n\nBody.\n\n# B\n\nOther body.\n")
+        self._commit_all()
+        self._run_cli("ingest-docs")
+        self.assertEqual(self._run_cli("prune")["total"], 0)  # its term starts again
+        self._age_sources()
+        self.assertEqual(self._run_cli("prune")["total"], 2)
+
+    def test_restore_returns_events_and_reviews_as_well(self) -> None:
+        task, run = self._task("WF-7", "accepted"), self._run("run-3", "closed_accepted")
+        back = [self._claim("status", "Датчик показывает шесть бар", 60),
+                self._event("WF-7 -> accepted :: тур открывает встречу", "открыть её по названию", 60, task),
+                self._event("closed run-3", "", 60, run=run),
+                self._review("Камера проверяется только на телефоне", 60, task)]
+        spec = self._closed_spec("# A\n\nBody.\n")
+        self.assertEqual(self._prune_all()["left_search"], 5)
+        chunk = self.db.execute("SELECT object_id FROM chunks").fetchone()[0]
+
+        error = self._run_cli_expect_exit("prune", "--restore", str(back[1]), str(chunk))[0]["error"]
+        self.assertIn(f"[{chunk}]", error)
+        self.assertIn("ingest-docs", error)
+        self.assertFalse(self._in_search(back[1]))
+
+        self.assertEqual(self._run_cli("prune", "--restore", *map(str, back))["restored"], 4)
+
+        rows = dict(self.db.execute("SELECT object_id, title || ' / ' || body || ' / ' || tags FROM index_docs"))
+        self.assertEqual(
+            [rows[oid] for oid in back[1:]],
+            ["checkpoint WF-7 / WF-7 -> accepted :: тур открывает встречу | next: открыть её по названию"
+             " / checkpoint,noprune",
+             "checkpoint run-3 / closed run-3 / checkpoint,noprune",
+             "review lead_review WF-7 pass / Камера проверяется только на телефоне"
+             " / verdict:pass,type:lead_review,noprune"])
+        found = {row[0] for row in self.db.execute(
+            "SELECT rowid FROM memory_fts WHERE memory_fts MATCH 'названию OR телефоне'")}
+        self.assertEqual(found, {back[1], back[3]})
+        for table, key in (("memory_vec", "rowid"), ("embedding_meta", "object_id")):
+            have = {row[0] for row in self.db.execute(f"SELECT {key} FROM {table}")}
+            self.assertLessEqual(set(back), have)
+        self.assertEqual(self._run_cli("prune")["total"], 0)  # age no longer takes them
+        self.assertEqual(self._run_cli("verify-doc-index")["archived_sources"], [spec])
 
     def test_restore_never_revives_a_replaced_record(self) -> None:
         old = {status: self._claim("status", f"{status} запись", 60)
