@@ -183,6 +183,7 @@ Every write goes through `memgraph` which handles the transactional insert into 
 5. **WF status transition.** On kickoff, in_progress, awaiting_review, findings, remediation, done, accepted, closed.
    - `memgraph wf-status --wf WF-1343 --status done --sha <commit_sha> [--note "…"]`
    - Also emits a corresponding `task_*` orchestration_event.
+   - `workflow_tasks.status` is the only source of a task's status: `recall` and `show` name it even where the stored index text is older, and `wf-status` brings the stored texts of all tasks up to it.
 6. **Run lifecycle.** Run opened, closeout, accepted, stopped.
    - `memgraph open-run --title "…" --tranche <name>`
    - `memgraph close-run --run <run_id> --status closed_accepted --sha <commit_sha>`

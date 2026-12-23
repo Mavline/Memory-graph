@@ -322,6 +322,44 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         self.assertTrue(index_doc["body"].startswith("Заменено решением 54. "))
         self.assertNotIn("summary", index_doc)
 
+    def test_a_task_is_shown_and_found_by_the_status_of_its_row(self) -> None:
+        def said(oid: int) -> str:
+            """What recall and show say about a task besides its row."""
+            hit = next(h for h in self._run_cli("recall", "насос")["hits"] if h["object_id"] == oid)
+            doc = self._run_cli("show", str(oid))["object"]["index_doc"]
+            return "\n".join([hit["summary"], hit["tags"], *map(str, doc.values())])
+
+        with mock.patch.object(MEMGRAPH, "call_embed", return_value=[0.0]):
+            run = self._run_cli("open-run")["run_id"]
+            new = self._run_cli(
+                "open-wf", "--run", run, "--title", "насос", "--agent", "lead; coder",
+                "--packet", "сбой при status=success", "--acceptance", "agent:lead; coder status:queued",
+            )["object_id"]
+            # An entry of an old import whose task has moved on since.
+            self._task("WF-2", "accepted")
+            old = self.db.execute("SELECT object_id FROM workflow_tasks WHERE wf_id='WF-2'").fetchone()[0]
+            self.db.execute(
+                "UPDATE index_docs SET title='насос', summary='planned | lead', tags='workflow_task planned lead',"
+                " body='agent:lead status:planned\nacceptance:\nплан' WHERE object_id=?", (old,))
+            self.assertIn("accepted | lead\nworkflow_task accepted lead", said(old))
+            self.assertNotIn("planned", said(old))
+
+            self.db.execute("UPDATE index_docs SET summary='Заменено WF-9. ' || summary, tags=tags || ',noprune'"
+                            " WHERE object_id=?", (new,))
+            for status in ("in_progress", "blocked", "accepted"):
+                self._run_cli("wf-status", "--wf", "WF-1", "--status", status)
+                self.assertIn(f"Заменено WF-9. agent=lead; coder status={status} packet=сбой при status=success\n"
+                              f"agent:lead; coder,status:{status},noprune", said(new))
+                self.assertNotIn("planned", said(new))
+
+        # Search reads the stored words, so a transition brings all of them up to date, and only them.
+        self.assertEqual(self.db.execute("SELECT rowid FROM memory_fts WHERE memory_fts MATCH 'planned'").fetchall(), [])
+        self.assertLess({old, new}, {row[0] for row in self.db.execute(
+            "SELECT rowid FROM memory_fts WHERE memory_fts MATCH 'accepted'")})
+        self.assertIn("status:queued", self.db.execute("SELECT body FROM index_docs WHERE object_id=?", (new,)).fetchone()[0])
+        self.assertEqual([event["details"] for event in self._run_cli("timeline", "--wf", "WF-1")["events"]],
+                         ["opened WF-1: насос", "WF-1 -> in_progress", "WF-1 -> blocked", "WF-1 -> accepted"])
+
     def test_failed_prune_changes_nothing(self) -> None:
         oid = self._claim("observation", "old", 60)
         with self.assertRaises(sqlite3.OperationalError):

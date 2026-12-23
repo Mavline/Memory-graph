@@ -779,6 +779,20 @@ def _recall_text(oid: int, field: str, text: str, body: str = "") -> Dict[str, s
     }
 
 
+def _task_texts(summary: str, body: str, tags: str, agent: str, status: str) -> List[str]:
+    """The index texts of a task, naming the status that its row has.
+
+    Only the word that open-wf wrote ("agent=A status=S …", tags "agent:A,status:S")
+    or an old import did ("S | A", "agent:A status:S …", "workflow_task S A") is
+    replaced: notes and the task's own words stay."""
+    a = re.escape(agent)
+    return [re.sub(pattern, status, text, count=1) for text, pattern in (
+        (summary, rf"(?<=agent={a} status=)\w+|\w+(?= \| {a})"),
+        (body, rf"(?<=\Aagent:{a} status:)\w+"),
+        (tags, rf"(?<=agent:{a},status:)\w+|(?<=workflow_task )\w+(?= {a})"),
+    )]
+
+
 def _live_sql(alias: str, *, validity: bool = True) -> str:
     """SQL condition: the row is neither replaced by another record nor expired."""
     cond = f"""NOT EXISTS (
@@ -2026,9 +2040,9 @@ def cmd_recall(args: argparse.Namespace) -> None:
     placeholders = ",".join("?" * len(ids))
     rows = conn.execute(
         f"""
-        SELECT object_id, object_type, title, summary, tags, body
-        FROM index_docs
-        WHERE object_id IN ({placeholders})
+        SELECT i.object_id, i.object_type, i.title, i.summary, i.body, i.tags, w.agent_role, w.status
+        FROM index_docs i LEFT JOIN workflow_tasks w ON w.object_id = i.object_id
+        WHERE i.object_id IN ({placeholders})
         """,
         ids,
     ).fetchall()
@@ -2042,11 +2056,13 @@ def cmd_recall(args: argparse.Namespace) -> None:
     for oid, adjusted_score, raw_score, authority_weight in ranked_scores:
         if oid not in by_id:
             continue
-        _, otype, title, summary, tags, body = by_id[oid]
+        _, otype, title, summary, body, tags, agent, status = by_id[oid]
         if type_filter and otype not in type_filter:
             continue
         if (oid in invalidation_sources or oid in retired_ids) and not args.include_invalidated:
             continue
+        if status:
+            summary, body, tags = _task_texts(summary, body, tags, agent, status)
         hit = {
             "object_id": int(oid),
             "object_type": otype,
@@ -2351,6 +2367,10 @@ def cmd_show(args: argparse.Namespace) -> None:
         (obj_id,),
     ).fetchone()
     if idx_row is not None:
+        if object_type == "workflow_task" and typed_dict:
+            title, *texts, aliases, indexed_at = idx_row
+            texts = _task_texts(*texts, typed_dict["agent_role"], typed_dict["status"])
+            idx_row = (title, *texts, aliases, indexed_at)
         index_doc = dict(zip(["title", "summary", "body", "tags", "aliases", "indexed_at"], idx_row))
         for field in ("summary", "body"):
             if _row_says(typed_dict, index_doc[field]):
@@ -2910,12 +2930,12 @@ def cmd_wf_status(args: argparse.Namespace) -> None:
     ts = now_utc()
     conn = connect(resolve_db_path(), need_vec=True)
     row = conn.execute(
-        "SELECT id, object_id, run_id, agent_role, title FROM workflow_tasks WHERE wf_id=?",
+        "SELECT id, run_id, agent_role, title FROM workflow_tasks WHERE wf_id=?",
         (args.wf,),
     ).fetchone()
     if not row:
         die(f"workflow_task '{args.wf}' not found", where="wf-status", code=2)
-    wf_db_id, obj_id, run_db_id, agent, title = row
+    wf_db_id, run_db_id, agent, title = row
 
     completion_ts = ts if args.status in ("done", "done_no_findings", "done_with_findings",
                                           "accepted", "closed", "cancelled", "published") else None
@@ -2947,11 +2967,16 @@ def cmd_wf_status(args: argparse.Namespace) -> None:
             "UPDATE workflow_tasks SET status=?, completed_at=COALESCE(?, completed_at) WHERE id=?",
             (args.status, completion_ts, wf_db_id),
         )
-        # refresh index_docs tags with new status
-        conn.execute(
-            "UPDATE index_docs SET tags=? WHERE object_id=?",
-            (f"agent:{agent},status:{args.status}", obj_id),
-        )
+        # Word search reads the stored texts. All tasks at once: older entries still
+        # name the status their task was opened with.
+        for oid, agent_role, status, *texts in conn.execute(
+            "SELECT w.object_id, w.agent_role, w.status, i.summary, i.body, i.tags"
+            " FROM workflow_tasks w JOIN index_docs i ON i.object_id = w.object_id"
+        ).fetchall():
+            fresh = _task_texts(*texts, agent_role, status)
+            if fresh != texts:
+                conn.execute(
+                    "UPDATE index_docs SET summary=?, body=?, tags=? WHERE object_id=?", (*fresh, oid))
 
         oe_obj_id = insert_object(conn, "orchestration_event", ts)
         conn.execute(

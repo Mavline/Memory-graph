@@ -34,7 +34,7 @@ Advances `workflow_tasks.status` and emits a corresponding `orchestration_event`
 
 1. `BEGIN IMMEDIATE`.
 2. `UPDATE workflow_tasks SET status=?, completed_at=COALESCE(?, completed_at) WHERE id=?`. `completed_at` is set to `now` iff the new status is terminal (`done*`, `accepted`, `closed`, `cancelled`, `published`).
-3. `UPDATE index_docs SET tags='agent:<role>,status:<new>' WHERE object_id=?` — keeps recall filters fresh.
+3. In the `index_docs` texts (`summary`, `tags`, an imported `body`) of every task that still name another status, replace that word with `workflow_tasks.status`. Notes added to the texts stay; the embedding text of a task names no status, so nothing is embedded again.
 4. Insert the orchestration_event and materialize it into `index_docs + memory_vec + embedding_meta` so later recalls surface the transition.
 5. `COMMIT`.
 
