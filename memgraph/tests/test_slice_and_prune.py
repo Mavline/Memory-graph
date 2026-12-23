@@ -366,17 +366,20 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
             new = self.db.execute("SELECT object_id FROM tranches").fetchone()[0]
             self.db.execute("UPDATE index_docs SET tags=tags || ',noprune' WHERE object_id=?", (new,))
             words = self._run_cli("open-run", "--title", "", "--tranche", "насос", "--boundary", "status:green насос")["object_id"]
-            # Entries of an old import whose records have moved on since.
+            # Entries of an old import whose records have moved on since, and one of an open-run
+            # that did not write the status.
             self._run("run-1", "stopped")
             self._run("run-2", "closed_accepted")
-            stopped, accepted = (row[0] for row in self.db.execute(
-                "SELECT object_id FROM runs WHERE run_id IN ('run-1','run-2') ORDER BY run_id"))
+            self._run("run-3", "closed_accepted")
+            stopped, accepted, silent = (row[0] for row in self.db.execute(
+                "SELECT object_id FROM runs WHERE run_id IN ('run-1','run-2','run-3') ORDER BY run_id"))
             closed = self._object("tranche", "M1.R1", self.now)
             self.db.execute("INSERT INTO tranches(object_id, tranche_name, milestone, phase, opened_at, status)"
                             " VALUES (?,'M1.R1','M1','Step 5',?,'closed')", (closed, self.now))
             for oid, body, tags in (
                 (stopped, "status:open\n[SCOPE]\ngit status:clean", "run open"),
                 (accepted, "status:paused", "status:paused,tranche:насос"),
+                (silent, "граница", "tranche:,noprune"),
                 (closed, "milestone:M1 phase:Step 5 status:open\nscope:план", "status:open"),
             ):
                 self.db.execute("UPDATE index_docs SET title='насос', summary='', body=?, tags=? WHERE object_id=?",
@@ -384,16 +387,22 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
             now = {
                 stopped: "status:stopped\n[SCOPE]\ngit status:clean\nrun stopped",
                 accepted: "status:closed_accepted\nstatus:closed_accepted,tranche:насос",
+                silent: "граница\nstatus:closed_accepted,tranche:,noprune",
                 closed: "milestone:M1 phase:Step 5 status:closed\nscope:план\nstatus:closed",
                 new: "M1\ntranche,status:open,noprune",
-                words: "status:green насос\ntranche:насос",
+                words: "status:green насос\nstatus:open,tranche:насос",
             }
             for oid, text in now.items():
                 self.assertTrue(self._said(oid).startswith(text), self._said(oid))
-                self.assertNotRegex(self._said(oid), "paused" if oid == new else "open|paused")
+                self.assertNotRegex(self._said(oid), "paused" if oid in (new, words) else "open|paused")
 
             self._run_cli("close-tranche", "--tranche", "насос", "--status", "accepted")
             self._run_cli("close-run", "--run", "run-2", "--status", "closed_rejected")
+            run_id = self.db.execute("SELECT run_id FROM runs WHERE object_id=?", (words,)).fetchone()[0]
+            for status in ("paused", "closed_accepted"):
+                self._run_cli("close-run", "--run", run_id, "--status", status)
+                now[words] = f"status:green насос\nstatus:{status},tranche:насос"
+                self.assertTrue(self._said(words).startswith(now[words]), self._said(words))
             now[new] = now[new].replace("open", "accepted")
             now[accepted] = now[accepted].replace("closed_accepted", "closed_rejected")
             for oid, text in now.items():
@@ -404,8 +413,9 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
             summary, body, tags = self.db.execute(
                 "SELECT summary, body, tags FROM index_docs WHERE object_id=?", (oid,)).fetchone()
             self.assertEqual(f"{summary or body}\n{tags}", text)
-        self.assertEqual(self.db.execute("SELECT rowid FROM memory_fts WHERE memory_fts MATCH 'paused'").fetchall(), [])
-        self.assertIn((stopped,), self.db.execute("SELECT rowid FROM memory_fts WHERE memory_fts MATCH 'stopped'").fetchall())
+        for word, those in (("paused", set()), ("stopped", {stopped}), ("closed_accepted", {silent, words})):
+            found = {row[0] for row in self.db.execute("SELECT rowid FROM memory_fts WHERE memory_fts MATCH ?", (word,))}
+            self.assertEqual(found & now.keys(), those)
 
     def test_failed_prune_changes_nothing(self) -> None:
         oid = self._claim("observation", "old", 60)

@@ -801,9 +801,12 @@ def _status_texts(summary: str, body: str, tags: str, status: str, agent: Option
         body = re.sub(rf"(?<=\Aagent:{a} status:)\w+", status, body)
         tags = re.sub(rf"(?<=agent:{a},status:)\w+|(?<=workflow_task )\w+(?= {a})", status, tags, count=1)
     else:
-        # tags "tranche,status:S"; import: first line "status:S" or "milestone:M phase:P status:S", tags "run S" or "status:S"
+        # tags "status:S,tranche:T" of a run, "tranche,status:S" of a tranche; import: first line
+        # "status:S" or "milestone:M phase:P status:S", tags "run S" or "status:S"
         body = re.sub(r"(?m)\A((?:milestone:.* )?status:)\w+$", rf"\g<1>{status}", body)
         tags = re.sub(r"\A((?:tranche,)?status:|run )\w+", rf"\g<1>{status}", tags)
+        if tags.startswith("tranche:"):  # open-run used to write no status
+            tags = f"status:{status},{tags}"
     return [summary, body, tags]
 
 
@@ -3102,7 +3105,7 @@ def cmd_open_run(args: argparse.Namespace) -> None:
             title=run_id,
             summary=args.title or "",
             body=args.boundary or "",
-            tags=f"tranche:{args.tranche or ''}",
+            tags=f"status:open,tranche:{args.tranche or ''}",
             aliases="",
             embedding_text=embedding_text,
             ts=ts,

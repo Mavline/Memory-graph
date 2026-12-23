@@ -14,7 +14,7 @@ Effect:
 
 1. `next_sequence_no = MAX(sequence_no)+1`. `run_id = f"run-{seq:03d}_{YYYY-MM-DD}"` (UTC date).
 2. Insert `objects(object_type='run')` + `runs(object_id, run_id, sequence_no, run_date, run_title, tranche_id, opened_at=now, status='open', boundary_decision)`.
-3. Materialize `index_docs + memory_vec + embedding_meta`.
+3. Materialize `index_docs` (tags `status:open,tranche:<name>`) `+ memory_vec + embedding_meta`.
 4. Insert `objects(object_type='orchestration_event')` + `orchestration_events(event_type='run_open', run_id, tranche_id, agent_role='orchestrator', details="opened <run_id>: <title>", next_action='queue first WF')` and materialize it.
 5. Commit.
 
