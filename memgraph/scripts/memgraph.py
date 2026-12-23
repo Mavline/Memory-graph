@@ -779,18 +779,43 @@ def _recall_text(oid: int, field: str, text: str, body: str = "") -> Dict[str, s
     }
 
 
-def _task_texts(summary: str, body: str, tags: str, agent: str, status: str) -> List[str]:
-    """The index texts of a task, naming the status that its row has.
+# index_docs with the status of the row, for the record types whose texts repeat it.
+_INDEX_WITH_STATUS = """(
+    SELECT i.*, w.agent_role, COALESCE(w.status, r.status, t.status) AS status
+    FROM index_docs i
+    LEFT JOIN workflow_tasks w ON w.object_id = i.object_id
+    LEFT JOIN runs r ON r.object_id = i.object_id
+    LEFT JOIN tranches t ON t.object_id = i.object_id
+)"""
 
-    Only the word that open-wf wrote ("agent=A status=S …", tags "agent:A,status:S")
-    or an old import did ("S | A", "agent:A status:S …", "workflow_task S A") is
-    replaced: notes and the task's own words stay."""
-    a = re.escape(agent)
-    return [re.sub(pattern, status, text, count=1) for text, pattern in (
-        (summary, rf"(?<=agent={a} status=)\w+|\w+(?= \| {a})"),
-        (body, rf"(?<=\Aagent:{a} status:)\w+"),
-        (tags, rf"(?<=agent:{a},status:)\w+|(?<=workflow_task )\w+(?= {a})"),
-    )]
+
+def _status_texts(summary: str, body: str, tags: str, status: str, agent: Optional[str]) -> List[str]:
+    """The index texts of a task (it has an agent), run or tranche, naming the status of its row.
+
+    Only the word that the open- command or an old import wrote is replaced: notes
+    and the record's own words stay."""
+    if agent:
+        # "agent=A status=S …", tags "agent:A,status:S"; import: "S | A", "agent:A status:S …", "workflow_task S A"
+        a = re.escape(agent)
+        summary = re.sub(rf"(?<=agent={a} status=)\w+|\w+(?= \| {a})", status, summary, count=1)
+        body = re.sub(rf"(?<=\Aagent:{a} status:)\w+", status, body)
+        tags = re.sub(rf"(?<=agent:{a},status:)\w+|(?<=workflow_task )\w+(?= {a})", status, tags, count=1)
+    else:
+        # tags "tranche,status:S"; import: first line "status:S" or "milestone:M phase:P status:S", tags "run S" or "status:S"
+        body = re.sub(r"(?m)\A((?:milestone:.* )?status:)\w+$", rf"\g<1>{status}", body)
+        tags = re.sub(r"\A((?:tranche,)?status:|run )\w+", rf"\g<1>{status}", tags)
+    return [summary, body, tags]
+
+
+def _renew_status_texts(conn: sqlite3.Connection) -> None:
+    """After a status change. Word search reads the stored texts, so all of them are
+    brought up to date: older entries still name the status their record was opened with."""
+    for oid, status, agent, *texts in conn.execute(
+        f"SELECT object_id, status, agent_role, summary, body, tags FROM {_INDEX_WITH_STATUS} WHERE status IS NOT NULL"
+    ).fetchall():
+        fresh = _status_texts(*texts, status, agent)
+        if fresh != texts:
+            conn.execute("UPDATE index_docs SET summary=?, body=?, tags=? WHERE object_id=?", (*fresh, oid))
 
 
 def _live_sql(alias: str, *, validity: bool = True) -> str:
@@ -2040,9 +2065,9 @@ def cmd_recall(args: argparse.Namespace) -> None:
     placeholders = ",".join("?" * len(ids))
     rows = conn.execute(
         f"""
-        SELECT i.object_id, i.object_type, i.title, i.summary, i.body, i.tags, w.agent_role, w.status
-        FROM index_docs i LEFT JOIN workflow_tasks w ON w.object_id = i.object_id
-        WHERE i.object_id IN ({placeholders})
+        SELECT object_id, object_type, title, summary, body, tags, status, agent_role
+        FROM {_INDEX_WITH_STATUS}
+        WHERE object_id IN ({placeholders})
         """,
         ids,
     ).fetchall()
@@ -2056,13 +2081,13 @@ def cmd_recall(args: argparse.Namespace) -> None:
     for oid, adjusted_score, raw_score, authority_weight in ranked_scores:
         if oid not in by_id:
             continue
-        _, otype, title, summary, body, tags, agent, status = by_id[oid]
+        _, otype, title, summary, body, tags, status, agent = by_id[oid]
         if type_filter and otype not in type_filter:
             continue
         if (oid in invalidation_sources or oid in retired_ids) and not args.include_invalidated:
             continue
         if status:
-            summary, body, tags = _task_texts(summary, body, tags, agent, status)
+            summary, body, tags = _status_texts(summary, body, tags, status, agent)
         hit = {
             "object_id": int(oid),
             "object_type": otype,
@@ -2367,9 +2392,9 @@ def cmd_show(args: argparse.Namespace) -> None:
         (obj_id,),
     ).fetchone()
     if idx_row is not None:
-        if object_type == "workflow_task" and typed_dict:
+        if object_type in ("workflow_task", "run", "tranche") and typed_dict:
             title, *texts, aliases, indexed_at = idx_row
-            texts = _task_texts(*texts, typed_dict["agent_role"], typed_dict["status"])
+            texts = _status_texts(*texts, typed_dict["status"], typed_dict.get("agent_role"))
             idx_row = (title, *texts, aliases, indexed_at)
         index_doc = dict(zip(["title", "summary", "body", "tags", "aliases", "indexed_at"], idx_row))
         for field in ("summary", "body"):
@@ -2967,16 +2992,7 @@ def cmd_wf_status(args: argparse.Namespace) -> None:
             "UPDATE workflow_tasks SET status=?, completed_at=COALESCE(?, completed_at) WHERE id=?",
             (args.status, completion_ts, wf_db_id),
         )
-        # Word search reads the stored texts. All tasks at once: older entries still
-        # name the status their task was opened with.
-        for oid, agent_role, status, *texts in conn.execute(
-            "SELECT w.object_id, w.agent_role, w.status, i.summary, i.body, i.tags"
-            " FROM workflow_tasks w JOIN index_docs i ON i.object_id = w.object_id"
-        ).fetchall():
-            fresh = _task_texts(*texts, agent_role, status)
-            if fresh != texts:
-                conn.execute(
-                    "UPDATE index_docs SET summary=?, body=?, tags=? WHERE object_id=?", (*fresh, oid))
+        _renew_status_texts(conn)
 
         oe_obj_id = insert_object(conn, "orchestration_event", ts)
         conn.execute(
@@ -3152,6 +3168,7 @@ def cmd_close_run(args: argparse.Namespace) -> None:
             "UPDATE runs SET status=?, closed_at=? WHERE id=?",
             (args.status, ts, run_db_id),
         )
+        _renew_status_texts(conn)
         oe_obj_id = insert_object(conn, "orchestration_event", ts)
         conn.execute(
             """
@@ -3454,6 +3471,7 @@ def cmd_close_tranche(args: argparse.Namespace) -> None:
             "UPDATE tranches SET status=?, closed_at=? WHERE id=?",
             (status_new, ts, tr_id),
         )
+        _renew_status_texts(conn)
         oe_obj_id = insert_object(conn, "orchestration_event", ts)
         conn.execute(
             """

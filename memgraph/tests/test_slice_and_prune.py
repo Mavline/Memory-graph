@@ -116,6 +116,12 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
     def _age_sources(self) -> None:
         self.db.execute("UPDATE sources SET imported_at = ?", (self.now - 40 * DAY,))
 
+    def _said(self, oid: int) -> str:
+        """What recall and show say about a record found by "насос", besides its row."""
+        hit = next(h for h in self._run_cli("recall", "насос")["hits"] if h["object_id"] == oid)
+        doc = self._run_cli("show", str(oid))["object"]["index_doc"]
+        return "\n".join([hit.get("summary") or hit["body"], hit["tags"], *map(str, doc.values())])
+
     def _in_search(self, oid: int) -> bool:
         return bool(
             self.db.execute("SELECT 1 FROM index_docs WHERE object_id=?", (oid,)).fetchone()
@@ -323,12 +329,6 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         self.assertNotIn("summary", index_doc)
 
     def test_a_task_is_shown_and_found_by_the_status_of_its_row(self) -> None:
-        def said(oid: int) -> str:
-            """What recall and show say about a task besides its row."""
-            hit = next(h for h in self._run_cli("recall", "насос")["hits"] if h["object_id"] == oid)
-            doc = self._run_cli("show", str(oid))["object"]["index_doc"]
-            return "\n".join([hit["summary"], hit["tags"], *map(str, doc.values())])
-
         with mock.patch.object(MEMGRAPH, "call_embed", return_value=[0.0]):
             run = self._run_cli("open-run")["run_id"]
             new = self._run_cli(
@@ -341,16 +341,16 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
             self.db.execute(
                 "UPDATE index_docs SET title='насос', summary='planned | lead', tags='workflow_task planned lead',"
                 " body='agent:lead status:planned\nacceptance:\nплан' WHERE object_id=?", (old,))
-            self.assertIn("accepted | lead\nworkflow_task accepted lead", said(old))
-            self.assertNotIn("planned", said(old))
+            self.assertIn("accepted | lead\nworkflow_task accepted lead", self._said(old))
+            self.assertNotIn("planned", self._said(old))
 
             self.db.execute("UPDATE index_docs SET summary='Заменено WF-9. ' || summary, tags=tags || ',noprune'"
                             " WHERE object_id=?", (new,))
             for status in ("in_progress", "blocked", "accepted"):
                 self._run_cli("wf-status", "--wf", "WF-1", "--status", status)
                 self.assertIn(f"Заменено WF-9. agent=lead; coder status={status} packet=сбой при status=success\n"
-                              f"agent:lead; coder,status:{status},noprune", said(new))
-                self.assertNotIn("planned", said(new))
+                              f"agent:lead; coder,status:{status},noprune", self._said(new))
+                self.assertNotIn("planned", self._said(new))
 
         # Search reads the stored words, so a transition brings all of them up to date, and only them.
         self.assertEqual(self.db.execute("SELECT rowid FROM memory_fts WHERE memory_fts MATCH 'planned'").fetchall(), [])
@@ -359,6 +359,53 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         self.assertIn("status:queued", self.db.execute("SELECT body FROM index_docs WHERE object_id=?", (new,)).fetchone()[0])
         self.assertEqual([event["details"] for event in self._run_cli("timeline", "--wf", "WF-1")["events"]],
                          ["opened WF-1: насос", "WF-1 -> in_progress", "WF-1 -> blocked", "WF-1 -> accepted"])
+
+    def test_a_run_and_a_tranche_are_shown_and_found_by_the_status_of_their_rows(self) -> None:
+        with mock.patch.object(MEMGRAPH, "call_embed", return_value=[0.0]):
+            self._run_cli("open-tranche", "--tranche", "насос", "--milestone", "M1", "--scope", "git status:clean")
+            new = self.db.execute("SELECT object_id FROM tranches").fetchone()[0]
+            self.db.execute("UPDATE index_docs SET tags=tags || ',noprune' WHERE object_id=?", (new,))
+            words = self._run_cli("open-run", "--title", "", "--tranche", "насос", "--boundary", "status:green насос")["object_id"]
+            # Entries of an old import whose records have moved on since.
+            self._run("run-1", "stopped")
+            self._run("run-2", "closed_accepted")
+            stopped, accepted = (row[0] for row in self.db.execute(
+                "SELECT object_id FROM runs WHERE run_id IN ('run-1','run-2') ORDER BY run_id"))
+            closed = self._object("tranche", "M1.R1", self.now)
+            self.db.execute("INSERT INTO tranches(object_id, tranche_name, milestone, phase, opened_at, status)"
+                            " VALUES (?,'M1.R1','M1','Step 5',?,'closed')", (closed, self.now))
+            for oid, body, tags in (
+                (stopped, "status:open\n[SCOPE]\ngit status:clean", "run open"),
+                (accepted, "status:paused", "status:paused,tranche:насос"),
+                (closed, "milestone:M1 phase:Step 5 status:open\nscope:план", "status:open"),
+            ):
+                self.db.execute("UPDATE index_docs SET title='насос', summary='', body=?, tags=? WHERE object_id=?",
+                                (body, tags, oid))
+            now = {
+                stopped: "status:stopped\n[SCOPE]\ngit status:clean\nrun stopped",
+                accepted: "status:closed_accepted\nstatus:closed_accepted,tranche:насос",
+                closed: "milestone:M1 phase:Step 5 status:closed\nscope:план\nstatus:closed",
+                new: "M1\ntranche,status:open,noprune",
+                words: "status:green насос\ntranche:насос",
+            }
+            for oid, text in now.items():
+                self.assertTrue(self._said(oid).startswith(text), self._said(oid))
+                self.assertNotRegex(self._said(oid), "paused" if oid == new else "open|paused")
+
+            self._run_cli("close-tranche", "--tranche", "насос", "--status", "accepted")
+            self._run_cli("close-run", "--run", "run-2", "--status", "closed_rejected")
+            now[new] = now[new].replace("open", "accepted")
+            now[accepted] = now[accepted].replace("closed_accepted", "closed_rejected")
+            for oid, text in now.items():
+                self.assertTrue(self._said(oid).startswith(text), self._said(oid))
+
+        # Closing brings the stored texts, which word search reads, up to date.
+        for oid, text in now.items():
+            summary, body, tags = self.db.execute(
+                "SELECT summary, body, tags FROM index_docs WHERE object_id=?", (oid,)).fetchone()
+            self.assertEqual(f"{summary or body}\n{tags}", text)
+        self.assertEqual(self.db.execute("SELECT rowid FROM memory_fts WHERE memory_fts MATCH 'paused'").fetchall(), [])
+        self.assertIn((stopped,), self.db.execute("SELECT rowid FROM memory_fts WHERE memory_fts MATCH 'stopped'").fetchall())
 
     def test_failed_prune_changes_nothing(self) -> None:
         oid = self._claim("observation", "old", 60)

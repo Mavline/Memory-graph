@@ -32,8 +32,9 @@ Inputs:
 Effect:
 
 1. `UPDATE runs SET status=?, closed_at=now WHERE run_id=?`.
-2. Insert + materialize `orchestration_events(event_type='run_closeout', …)`.
-3. Commit.
+2. Bring the index texts up to the new status (step 3 of `update_workflow_status.md`).
+3. Insert + materialize `orchestration_events(event_type='run_closeout', …)`.
+4. Commit.
 
 ## Policy coupling
 
