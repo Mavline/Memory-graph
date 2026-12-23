@@ -1,6 +1,7 @@
 """Startup slice, pruning and retired-record rules on the canonical schema."""
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import tempfile
@@ -281,6 +282,45 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         self.assertEqual((hits[whole]["text"], "truncated" in hits[whole]), (short, False))
         self.assertEqual((hits[part]["text"], hits[part]["truncated"]),
                          (long[:400] + "…", f"400 of 906 characters, whole text: show {part}"))
+
+    def test_a_record_without_a_summary_is_shown_by_its_text(self) -> None:
+        with mock.patch.object(MEMGRAPH, "call_embed", return_value=[0.0]):
+            long = self._run_cli("open-run", "--boundary", "насос " + "я" * 900)["object_id"]
+            short = self._run_cli("open-run", "--boundary", "насос стоит")["object_id"]
+            hits = {h["object_id"]: h for h in self._run_cli("recall", "насос")["hits"]}
+        self.assertEqual((hits[long]["summary"], hits[long]["truncated"]),
+                         ("насос " + "я" * 394 + "…", f"400 of 906 characters, whole text: show {long}"))
+        self.assertEqual((hits[short]["summary"], "truncated" in hits[short]), ("насос стоит", False))
+
+    def test_show_prints_each_text_once_and_keeps_what_only_the_index_says(self) -> None:
+        start = "Насос " * 20
+        with mock.patch.object(MEMGRAPH, "call_embed", return_value=[0.0]):
+            claim = self._run_cli("write-claim", "--type", "fact", "--statement", start + "КОНЕЦ Факта")["object_id"]
+            decision = self._run_cli(
+                "write-decision", "--title", "Насос", "--summary", start + "КОНЕЦ Сводки",
+                "--decision", start + "КОНЕЦ Решения", "--rationale", start + "КОНЕЦ Причины",
+                "--consequences", start + "КОНЕЦ Следствия", "--relates-to", str(claim))["object_id"]
+        _git(self.repo, "init", "-q")
+        self._write("docs/pump.md", "# Насос\n\n" + start + "КОНЕЦ Раздела\n")
+        self._commit_all()
+        self._run_cli("ingest-docs")
+        section = self.db.execute("SELECT object_id FROM chunks").fetchone()[0]
+        for oid, texts in ((claim, ["факта"]), (section, ["раздела"]),
+                           (decision, ["сводки", "решения", "причины", "следствия"])):
+            shown = json.dumps(self._run_cli("show", str(oid)), ensure_ascii=False).casefold()
+            self.assertEqual([shown.count("конец " + text) for text in texts], [1] * len(texts))
+
+        # Scripts read the typed row and the edges, so all of both stays.
+        shown = self._run_cli("show", str(claim))["object"]
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(claims)")}
+        self.assertEqual(set(shown["typed"]), columns - {"normalized_statement"})
+        self.assertEqual([edge["source_object_id"] for edge in shown["relations"]["incoming"]], [decision])
+        self.assertEqual(set(shown["index_doc"]), {"title", "tags", "aliases", "indexed_at"})
+
+        self.db.execute("UPDATE index_docs SET body = 'Заменено решением 54. ' || body WHERE object_id = ?", (decision,))
+        index_doc = self._run_cli("show", str(decision))["object"]["index_doc"]
+        self.assertTrue(index_doc["body"].startswith("Заменено решением 54. "))
+        self.assertNotIn("summary", index_doc)
 
     def test_failed_prune_changes_nothing(self) -> None:
         oid = self._claim("observation", "old", 60)

@@ -8,8 +8,9 @@ Subcommands:
                            what prune took out of the index.
     prune                  Preview / --apply: old process records leave the
                            search index, their rows stay in the database.
-    show <object_id>      Full text of one object: typed row, body, evidence
-                           chunk, every incoming + outgoing relation.
+    show <object_id>      Full text of one object, each text once: typed row,
+                           index entry, evidence chunk, every incoming +
+                           outgoing relation.
     next-wf               Next workflow_task.sequence_no + WF-<N>.
     next-run              Next run.sequence_no + run-<N>.
     policy <fragment>     List policies matching name fragment.
@@ -764,8 +765,10 @@ def _recall_text(oid: int, field: str, text: str, body: str = "") -> Dict[str, s
     """The text of a recall hit, at most RECALL_TEXT_CHARS characters of it.
 
     A text shown in part says so and names the command that prints it whole. So
-    does a document section: its summary is only the start of its body.
+    does a document section: its summary is only the start of its body. A record
+    without a summary is shown by its body.
     """
+    text = text if text.strip() else body
     whole = body if body.startswith(text) else text
     shown = text[:RECALL_TEXT_CHARS]
     if shown == whole:
@@ -2281,13 +2284,25 @@ def _row_to_dict(conn: sqlite3.Connection, table: str, row: Tuple) -> Dict[str, 
     return dict(zip(cols, row))
 
 
-def cmd_show(args: argparse.Namespace) -> None:
-    """Return the full, untruncated representation of one object.
+def _row_says(row: Dict[str, Any], text: str) -> bool:
+    """The typed row already holds this index text: inside one value, or as
+    several values under their column names, the way index bodies are composed."""
+    values = sorted((v for v in row.values() if isinstance(v, str) and v), key=len, reverse=True)
+    if any(text in value for value in values):
+        return True
+    for value in values:
+        text = text.replace(value, " ")
+    return set(re.findall(r"\w+", text.casefold())) <= set(re.split(r"[_ ]", " ".join(row)))
 
-    Includes: objects row, the typed structured-table row, index_docs body,
-    the primary_evidence_chunk body (for claim/decision/workflow_task when
-    set), and every relation touching the object (incoming + outgoing) with
-    the peer's title and object_type.
+
+def cmd_show(args: argparse.Namespace) -> None:
+    """Return the full, untruncated representation of one object, each text once.
+
+    Includes: objects row, the typed structured-table row, the index_docs entry
+    (its summary and body only where they say more than the typed row), the
+    primary_evidence_chunk body (for claim/decision/workflow_task when set), and
+    every relation touching the object (incoming + outgoing) with the peer's
+    title and object_type.
     """
     conn = connect(resolve_db_path(), need_vec=False)
     try:
@@ -2314,6 +2329,7 @@ def cmd_show(args: argparse.Namespace) -> None:
         result["invalidated_by"] = replaced_by[obj_id]
 
     typed_table = TYPED_TABLE_BY_OBJECT_TYPE.get(object_type)
+    typed_dict: Dict[str, Any] = {}
     evidence_chunk_id: Optional[int] = None
     if typed_table:
         typed_row = conn.execute(
@@ -2322,6 +2338,7 @@ def cmd_show(args: argparse.Namespace) -> None:
         ).fetchone()
         if typed_row is not None:
             typed_dict = _row_to_dict(conn, typed_table, typed_row)
+            typed_dict.pop("normalized_statement", None)  # the statement in lower case
             result["typed"] = typed_dict
             if typed_dict.get("primary_evidence_chunk_id"):
                 try:
@@ -2330,23 +2347,15 @@ def cmd_show(args: argparse.Namespace) -> None:
                     evidence_chunk_id = None
 
     idx_row = conn.execute(
-        """
-        SELECT object_type, title, summary, body, tags, aliases,
-               embedding_text, embedding_text_hash, indexed_at
-        FROM index_docs WHERE object_id = ?
-        """,
+        "SELECT title, summary, body, tags, aliases, indexed_at FROM index_docs WHERE object_id = ?",
         (obj_id,),
     ).fetchone()
     if idx_row is not None:
-        result["index_doc"] = dict(
-            zip(
-                [
-                    "object_type", "title", "summary", "body", "tags",
-                    "aliases", "embedding_text", "embedding_text_hash", "indexed_at",
-                ],
-                idx_row,
-            )
-        )
+        index_doc = dict(zip(["title", "summary", "body", "tags", "aliases", "indexed_at"], idx_row))
+        for field in ("summary", "body"):
+            if _row_says(typed_dict, index_doc[field]):
+                del index_doc[field]
+        result["index_doc"] = index_doc
 
     if evidence_chunk_id is not None:
         chunk_row = conn.execute(
@@ -5670,7 +5679,7 @@ def build_parser() -> argparse.ArgumentParser:
     tl.add_argument("--wf")
     tl.set_defaults(func=cmd_timeline)
 
-    sh = sub.add_parser("show", help="Print the full text of one object: all columns of its typed table, the index_docs body, primary evidence chunk, and every relation (incoming + outgoing).")
+    sh = sub.add_parser("show", help="Print the full text of one object, each text once: its typed row, its index entry (summary and body only where they say more than the row), primary evidence chunk, and every relation (incoming + outgoing).")
     sh.add_argument("object_id", help="objects.id of the target")
     sh.set_defaults(func=cmd_show)
 

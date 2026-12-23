@@ -116,10 +116,13 @@ memgraph is the primary interface to project memory. Start small and pull the
 rest: `memgraph/memgraph session-context` is a digest of up to 6,000 characters
 (it says how many records did not fit), `memgraph/memgraph recall "<query>"` is
 the hybrid FTS+vector search, `memgraph/memgraph show <id>` is one object's full
-text. A recall hit shows at most 400 characters of a record's text and the first 300
-of a document section; a text shown in part is marked `truncated`, with its full
-length and the command that prints it whole. Object bodies and timelines are never
-truncated. On Windows, use
+text. A recall hit shows at most 400 characters of a record's text (its summary, or
+its body when it has none) and the first 300 of a document section; a text shown in
+part is marked `truncated`, with its full length and the command that prints it
+whole. `show` prints each text once: `typed` is the record itself, `index_doc` stands
+there only while the record is in the search index, with a `summary` or `body` only
+where they say more than `typed`. Object bodies and timelines are never truncated. On
+Windows, use
 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 <command>`;
 `pwsh` is an optional PowerShell 7 replacement, not a requirement.
 
