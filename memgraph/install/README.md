@@ -97,9 +97,12 @@ memory is a healthy state.
 
 Shared rule for every agent:
 
-    If `.agent/memory.db` exists, run the wrapper's `session-context` command at
-    session start and use the wrapper for all recall/write operations. Never
-    call `scripts/*.py` directly.
+    If `.agent/memory.db` is absent, the memory skill is idle. If it exists, run
+    the wrapper's `session-context` command at session start, then read
+    `directives --page 1` and every next page through `end of directives`; use
+    the wrapper for all recall/write operations. After automatic or manual
+    context compression, reread the complete project AGENTS.md through its end
+    marker and repeat that startup read. Never call `scripts/*.py` directly.
 
 For Claude, put the hook in the PROJECT's `.claude/settings.json` — NOT the
 global machine config, or it will not move between machines. Use
@@ -124,8 +127,7 @@ root, so the same startup rule covers it.
 `session-context` is read-only SQL, so startup works offline and before the key is
 set. Its digest stays under 6,000 characters because Claude Code shows only a
 2,000-character preview of hook output above 10,000 characters and Codex cuts it
-near 2,500 tokens. `AGENTS.md` has limits too: Codex reads 32 KiB of project
-instructions by default, Antigravity 24,000 bytes per file; keep it under 20 KB.
+near 2,500 tokens.
 
 ## Updating the kit in a project
 
@@ -141,6 +143,7 @@ Infrastructure verification — works with an empty memory and no documents.
 macOS / Linux (run from the project root):
 
     memgraph/memgraph session-context                        # pure SQL, no key
+    memgraph/memgraph directives --page 1                    # continue to end of directives
     memgraph/memgraph recall "<any phrase>"                  # needs key; must report "vector_leg": true
 
 Zero recall hits on an empty memory is the healthy result, not a failure. Do

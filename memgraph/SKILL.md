@@ -116,21 +116,25 @@ memgraph is the primary interface to project memory. Start small and pull the
 rest: `memgraph/memgraph session-context` is a digest of up to 6,000 characters
 (it says how many records did not fit), `memgraph/memgraph recall "<query>"` is
 the hybrid FTS+vector search, `memgraph/memgraph show <id>` is one object's full
-text. A recall hit shows at most 400 characters of a record's text (its summary, or
-its body when it has none) and the first 300 of a document section; a text shown in
-part is marked `truncated`, with its full length and the command that prints it
-whole. `show` prints each text once: `typed` is the record itself, `index_doc` stands
-there only while the record is in the search index, with a `summary` or `body` only
-where they say more than `typed`. Object bodies and timelines are never truncated. On
-Windows, use
+text. Recall returns the full original text for a policy or `claim(rule)`; every
+other record preview is at most 1,500 characters (a document section remains 300).
+`truncated` and, where a distinct summary hides a body, `summary_only` name the
+`show <id>` command that prints it whole. `directives --page N` paginates all live
+policies and rules with a strict 8,000-byte text-page ceiling. `show` prints each
+text once: `typed` is the record itself, `index_doc` stands there only while the
+record is in the search index, with a `summary` or `body` only where they say more
+than `typed`. Object bodies and timelines are never truncated. On Windows, use
 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 <command>`;
 `pwsh` is an optional PowerShell 7 replacement, not a requirement.
 
 Startup integration should run the same wrapper's `session-context`: Claude can
 do this with a repo-local `.claude/settings.json` SessionStart hook; Codex
 and Antigravity should carry the same rule in project-local `AGENTS.md` and run
-the wrapper at session start or through any available local hook. The digest fits
-every agent's hook limit; never widen it by printing the JSON dump at startup.
+the wrapper at session start or through any available local hook. When the DB
+exists, continue with `directives --page 1` through `end of directives`; after
+automatic or manual context compression, reread the complete `AGENTS.md` through
+its end marker and repeat that startup read. The digest fits every agent's hook
+limit; never widen it by printing the JSON dump at startup.
 
 Markdown files in `memory-bank/` are a historical archive from the
 pre-migration era. They are preserved on disk for audit only and are
@@ -150,7 +154,7 @@ and update the DB through the appropriate `memgraph` write helper
 `write-claim`, etc.). Do not silently merge and do not fall back on
 markdown as authoritative.
 
-1. **Session start.** Startup integration runs `memgraph/memgraph session-context` automatically on macOS/Linux or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context` on Windows. Read-only pure SQL, no embedding call: standing rules and owner orders, recent and proposed decisions, risks of the last 14 days, unfinished work, the next steps from its latest events, next WF number, and a maintenance line when a prune is due. `--format json` is the complete dump for scripts; `--only <block>,<block>` prints single blocks of it, e.g. all unfinished work: `--only active_tranches,top_open_wf,open_runs`. If startup integration is not installed, run it manually once per new session.
+1. **Session start.** If `.agent/memory.db` is absent, the memory skill is idle. Otherwise startup integration runs `memgraph/memgraph session-context` automatically on macOS/Linux or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context` on Windows, then reads `directives --page 1` and every next page through `end of directives`. These are read-only pure SQL: the digest has standing rules and owner orders, recent and proposed decisions, risks of the last 14 days, unfinished work, the next steps from its latest events, next WF number, and a maintenance line when a prune is due. `--format json` is the complete dump for scripts; `--only <block>,<block>` prints single blocks of it, e.g. all unfinished work: `--only active_tranches,top_open_wf,open_runs`. After automatic or manual context compression, reread the complete project `AGENTS.md` through its end marker and repeat this startup read. If startup integration is not installed, run it manually once per new session.
 2. **Before any non-trivial task.** Run `memgraph/memgraph recall "<query>"` to hybrid-search (FTS5 + vector RRF). Triggers: "implement X", "fix Y", "refactor Z", "investigate bug", "why does … behave …", "is there a policy about …". One OpenAI embedding call (~$0.000003). Skip only for pure typo fixes, formatting-only diffs, or questions that can be answered from the current packet alone.
 3. **On unclear code behavior.** Run `memgraph/memgraph recall "<symptom phrase>" --type claim,event,decision`. Surfaces prior `claim(gotcha|risk|observation)` entries.
 4. **Before opening a new WF.** Run `memgraph/memgraph next-wf` to get the next valid `sequence_no` and the expected `wf_id` string. Pure SQL.
@@ -314,8 +318,9 @@ document CONTENT retrievable by hybrid recall alongside typed records.
   `thematic_doc` chunks — keep weight `1.0` (search score reflects relevance;
   normative status is carried by `source_role` and explicit promotion to typed
   records, not by ranking penalties).
-- Final projection: `object_type`, `title`, `summary` (at most 400 characters;
-  `truncated` marks a text shown in part), `score`, `raw_score`,
+- Final projection: `object_type`, `title`, `summary` (full original text for a
+  policy or `claim(rule)`; otherwise at most 1,500 characters), `truncated` or
+  `summary_only` when `show <id>` is required, `score`, `raw_score`,
   `authority_weight`, and provenance/structured-row pointers.
 - Hidden from recall and session-context by default: objects targeted by an
   active `invalidates` or `supersedes` edge, records whose own status is

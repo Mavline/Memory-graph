@@ -5,7 +5,8 @@ Wraps atomic inserts into four tables: `objects`, `decisions`, `index_docs`, `me
 ## Inputs
 
 - `--title` — short human identifier (≤100 chars recommended).
-- `--summary` — one-paragraph summary. Recall results show its first 400 characters.
+- `--summary` — one-paragraph summary. Recall shows at most its first 1,500
+  characters and adds `summary_only` when the decision body is distinct.
 - `--decision` — the actual decision text.
 - `--rationale` (optional) — why this decision was made.
 - `--consequences` (optional) — downstream implications.

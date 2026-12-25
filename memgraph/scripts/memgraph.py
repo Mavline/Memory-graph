@@ -3,9 +3,13 @@
 
 Subcommands:
     session-context       Startup digest for a fresh session (pure SQL, read-only).
+    directives            Paginated full-text standing policies and rules (pure SQL,
+                           read-only, strict UTF-8 byte ceiling per page).
     recall "<query>"      Hybrid FTS + vector recall (1 embedding call), up to
-                           400 characters of each text; --archived searches
-                           what prune took out of the index.
+                           1,500 characters of ordinary texts (full verbatim text
+                           for owner directives; truncated/summary_only flags point
+                           to show <id>); --archived searches what prune took out
+                           of the index.
     prune                  Preview / --apply: old process records leave the
                            search index, their rows stay in the database.
     show <object_id>      Full text of one object, each text once: typed row,
@@ -758,25 +762,61 @@ def _clip(text: Any, limit: int) -> str:
     return one_line if len(one_line) <= limit else one_line[: limit - 1].rstrip() + "…"
 
 
-RECALL_TEXT_CHARS = 400
+RECALL_TEXT_CHARS = 1500
+DIRECTIVES_DEFAULT_BYTE_LIMIT = 8000
+DIRECTIVES_MIN_BYTE_LIMIT = 1024
 
 
-def _recall_text(oid: int, field: str, text: str, body: str = "") -> Dict[str, str]:
-    """The text of a recall hit, at most RECALL_TEXT_CHARS characters of it.
+def _recall_text(
+    oid: int,
+    field: str,
+    text: str,
+    body: str = "",
+    *,
+    limit: int = RECALL_TEXT_CHARS,
+) -> Dict[str, str]:
+    """The text of a recall hit, at most `limit` characters of it.
 
     A text shown in part says so and names the command that prints it whole. So
     does a document section: its summary is only the start of its body. A record
-    without a summary is shown by its body.
+    without a summary is shown by its body. When a shorter or different summary
+    stands in front of a distinct body, `summary_only` warns the reader to run
+    `memgraph show <id>`.
     """
-    text = text if text.strip() else body
-    whole = body if body.startswith(text) else text
-    shown = text[:RECALL_TEXT_CHARS]
-    if shown == whole:
-        return {field: text}
-    return {
-        field: shown + "…",
-        "truncated": f"{len(shown)} of {len(whole)} characters, whole text: show {oid}",
-    }
+    has_summary = bool(text and text.strip())
+    primary = text if has_summary else body
+    body_str = body or ""
+    if has_summary and body_str.startswith(primary):
+        whole = body_str
+        shown = primary[:limit]
+        if shown == whole or shown.strip() == whole.strip():
+            return {field: primary}
+        return {
+            field: shown + "…",
+            "truncated": f"{len(shown)} of {len(whole)} characters, whole text: show {oid}",
+        }
+    shown = primary[:limit]
+    result: Dict[str, str]
+    if len(shown) < len(primary):
+        result = {
+            field: shown + "…",
+            "truncated": f"{len(shown)} of {len(primary)} characters, whole text: show {oid}",
+        }
+    else:
+        result = {field: primary}
+    body_stripped = body_str.strip()
+    shown_stripped = shown.strip()
+    if (
+        has_summary
+        and body_stripped
+        and body_stripped != shown_stripped
+        and body_stripped not in shown_stripped
+    ):
+        result["summary_only"] = (
+            f"summary shown ({len(shown)} chars); full record is {len(body_str)} chars"
+            f" — run: memgraph show {oid}"
+        )
+    return result
 
 
 # index_docs with the status of the row, for the record types whose texts repeat it.
@@ -869,6 +909,314 @@ def _spec_is_closed(conn: sqlite3.Connection, path: str) -> bool:
     )
 
 
+def collect_live_directives(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    """Return live standing directives: active/locked policies and active rules only.
+
+    Decisions are deliberately excluded. Their permanence must be promoted manually
+    to a policy or rule; title, tag and wording heuristics are not authority.
+    """
+    records: List[Dict[str, Any]] = []
+
+    def day(epoch: Optional[int]) -> str:
+        return time.strftime("%Y-%m-%d", time.gmtime(int(epoch))) if epoch else "—"
+
+    for oid, ts, name, source_file, text in conn.execute(
+        f"""
+        SELECT p.object_id, p.effective_from, p.policy_name, p.source_file, p.policy_text
+        FROM policies p
+        WHERE p.status IN ('active','locked') AND {_live_sql('p', validity=False)}
+        """
+    ).fetchall():
+        records.append(
+            {
+                "object_id": int(oid),
+                "kind": "policy",
+                "timestamp": int(ts or 0),
+                "date": day(ts),
+                "title": str(name or "").strip(),
+                "source_file": str(source_file or "").strip(),
+                "text": str(text or ""),
+            }
+        )
+
+    for oid, ts, stmt in conn.execute(
+        f"""
+        SELECT c.object_id, c.recorded_at, c.statement
+        FROM claims c
+        WHERE c.status = 'active' AND c.claim_type = 'rule' AND {_live_sql('c')}
+        """
+    ).fetchall():
+        records.append(
+            {
+                "object_id": int(oid),
+                "kind": "rule",
+                "timestamp": int(ts or 0),
+                "date": day(ts),
+                "title": "",
+                "source_file": "",
+                "text": str(stmt or ""),
+            }
+        )
+
+    records.sort(key=lambda r: (-int(r["timestamp"] or 0), -int(r["object_id"])))
+    return records
+
+
+def _directives_snapshot(records: Sequence[Dict[str, Any]]) -> str:
+    payload = [
+        [
+            r["object_id"], r["kind"], r["timestamp"], r["title"],
+            r["source_file"], r["text"],
+        ]
+        for r in records
+    ]
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:12]
+
+
+def _directive_entry_head(rec: Dict[str, Any], part: Optional[Tuple[int, int]] = None) -> str:
+    head = f"#{rec['object_id']} [{rec['kind']}] {rec['date']}"
+    if rec["title"]:
+        head += f" {rec['title']}"
+    if rec["source_file"]:
+        head += f" ({rec['source_file']})"
+    if part is not None:
+        head += f" [part {part[0]}/{part[1]}]"
+    return head
+
+
+def _format_directive_entry(
+    rec: Dict[str, Any], text: str, part: Optional[Tuple[int, int]] = None
+) -> str:
+    head = _directive_entry_head(rec, part=part)
+    return f"{head}\n{text}" if text else head
+
+
+def _split_utf8_chunks(text: str, max_bytes: int) -> List[str]:
+    """Split text into non-empty chunks, each <= max_bytes UTF-8 bytes,
+    preferring newline then space then UTF-8 character boundaries without losing any char."""
+    if max_bytes < 16:
+        raise ValueError(f"chunk byte budget too small ({max_bytes})")
+    chunks: List[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        lo, hi = pos + 1, n
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if len(text[pos:mid].encode("utf-8")) <= max_bytes:
+                lo = mid
+            else:
+                hi = mid - 1
+        end = lo
+        if end < n:
+            nl = text.rfind("\n", pos + (end - pos) // 2, end)
+            if nl != -1 and nl >= pos:
+                end = nl + 1
+            else:
+                sp = text.rfind(" ", pos + (end - pos) * 3 // 4, end)
+                if sp != -1 and sp >= pos:
+                    end = sp + 1
+        chunks.append(text[pos:end])
+        pos = end
+    return chunks
+
+
+def _render_directives_page_str(
+    page_no: int,
+    total_pages: int,
+    items: Sequence[Dict[str, Any]],
+    total_records: int,
+    snapshot: str,
+) -> str:
+    if total_records == 0:
+        header = (
+            f"=== memgraph directives (page 1 of 1 | records 0..0 of 0"
+            f" | ids: none | snapshot {snapshot}) ==="
+        )
+        footer = f"=== end of directives: 0 directives delivered (snapshot {snapshot}) ==="
+        return f"{header}\n\n{footer}\n"
+    first_idx = items[0]["record_index"]
+    last_idx = items[-1]["record_index"]
+    seen_ids: List[int] = []
+    for item in items:
+        oid = item["object_id"]
+        if not seen_ids or seen_ids[-1] != oid:
+            seen_ids.append(oid)
+    id_list = ",".join(str(oid) for oid in seen_ids)
+    header = (
+        f"=== memgraph directives (page {page_no} of {total_pages}"
+        f" | records {first_idx}..{last_idx} of {total_records}"
+        f" | ids: {id_list} | snapshot {snapshot}) ==="
+    )
+    if page_no < total_pages:
+        footer = (
+            f"Next page: memgraph/memgraph directives --page {page_no + 1}"
+            f" (snapshot {snapshot}, {total_pages - page_no} page(s) remaining)"
+        )
+    else:
+        footer = (
+            f"=== end of directives: {total_records} directives delivered"
+            f" (snapshot {snapshot}) ==="
+        )
+    body = "\n\n".join(item["rendered"] for item in items)
+    return f"{header}\n\n{body}\n\n{footer}\n"
+
+
+def paginate_directives(
+    records: Sequence[Dict[str, Any]],
+    byte_limit: int = DIRECTIVES_DEFAULT_BYTE_LIMIT,
+) -> Tuple[str, List[List[Dict[str, Any]]]]:
+    """Pack directive records into pages so every rendered text page is <= byte_limit UTF-8 bytes."""
+    if byte_limit < DIRECTIVES_MIN_BYTE_LIMIT:
+        raise ValueError(f"byte_limit must be >= {DIRECTIVES_MIN_BYTE_LIMIT}")
+    snapshot = _directives_snapshot(records)
+    total_records = len(records)
+    if total_records == 0:
+        return snapshot, [[]]
+
+    def pack(digits: int) -> List[List[Dict[str, Any]]]:
+        total_pages_upper = 10 ** digits - 1
+        worst_page_no = 10 ** (digits - 1)
+
+        def fits(page_items: Sequence[Dict[str, Any]]) -> bool:
+            candidate = _render_directives_page_str(
+                worst_page_no, total_pages_upper, page_items, total_records, snapshot
+            )
+            return len(candidate.encode("utf-8")) <= byte_limit
+
+        pages: List[List[Dict[str, Any]]] = []
+        current: List[Dict[str, Any]] = []
+
+        for idx, rec in enumerate(records, start=1):
+            whole_item = {
+                **rec,
+                "record_index": idx,
+                "rendered": _format_directive_entry(rec, rec["text"]),
+                "part": None,
+                "total_parts": None,
+            }
+            if current and fits([*current, whole_item]):
+                current.append(whole_item)
+                continue
+            if current:
+                pages.append(current)
+                current = []
+            if fits([whole_item]) or not rec["text"]:
+                current = [whole_item]
+                continue
+
+            part_upper = 999
+            while True:
+                empty_item = {
+                    **rec,
+                    "record_index": idx,
+                    "rendered": _format_directive_entry(rec, "", part=(part_upper, part_upper)) + "\n",
+                    "part": part_upper,
+                    "total_parts": part_upper,
+                }
+                overhead = len(
+                    _render_directives_page_str(
+                        worst_page_no, total_pages_upper, [empty_item], total_records, snapshot
+                    ).encode("utf-8")
+                )
+                chunk_budget = byte_limit - overhead
+                chunks = _split_utf8_chunks(rec["text"], chunk_budget)
+                if len(chunks) <= part_upper:
+                    break
+                part_upper = len(chunks) * 10
+
+            total_parts = len(chunks)
+            for part_no, chunk_text in enumerate(chunks, start=1):
+                part_item = {
+                    **rec,
+                    "text": chunk_text,
+                    "record_index": idx,
+                    "rendered": _format_directive_entry(
+                        rec, chunk_text, part=(part_no, total_parts)
+                    ),
+                    "part": part_no,
+                    "total_parts": total_parts,
+                }
+                pages.append([part_item])
+
+        if current:
+            pages.append(current)
+        return pages
+
+    digits = max(4, len(str(max(1, total_records * 10))))
+    pages = pack(digits)
+    if len(pages) >= 10 ** digits:
+        pages = pack(len(str(len(pages))) + 1)
+    return snapshot, pages
+
+
+def cmd_directives(args: argparse.Namespace) -> None:
+    page = int(args.page)
+    byte_limit = int(args.byte_limit)
+    if page < 1:
+        die("--page must be >= 1", where="directives", code=2)
+    if byte_limit < DIRECTIVES_MIN_BYTE_LIMIT:
+        die(
+            f"--byte-limit must be >= {DIRECTIVES_MIN_BYTE_LIMIT}",
+            where="directives",
+            code=2,
+        )
+    conn = connect(resolve_db_path(), need_vec=False)
+    records = collect_live_directives(conn)
+    snapshot, pages = paginate_directives(records, byte_limit=byte_limit)
+    total_pages = len(pages)
+    if page > total_pages:
+        die(
+            f"page {page} out of range (total_pages={total_pages}, snapshot={snapshot})",
+            where="directives",
+            code=2,
+        )
+    page_items = pages[page - 1]
+    if args.format == "json":
+        seen_ids: List[int] = []
+        for item in page_items:
+            if not seen_ids or seen_ids[-1] != item["object_id"]:
+                seen_ids.append(item["object_id"])
+        directives_out: List[Dict[str, Any]] = []
+        for item in page_items:
+            entry: Dict[str, Any] = {
+                "object_id": item["object_id"],
+                "kind": item["kind"],
+                "date": item["date"],
+                "timestamp": item["timestamp"],
+                "title": item["title"],
+                "source_file": item["source_file"],
+                "text": item["text"],
+            }
+            if item["part"] is not None:
+                entry["part"] = item["part"]
+                entry["total_parts"] = item["total_parts"]
+            directives_out.append(entry)
+        json.dump(
+            {
+                "ok": True,
+                "page": page,
+                "total_pages": total_pages,
+                "byte_limit": byte_limit,
+                "total_directives": len(records),
+                "snapshot": snapshot,
+                "has_next": page < total_pages,
+                "ids": seen_ids,
+                "directives": directives_out,
+            },
+            sys.stdout,
+            ensure_ascii=False,
+        )
+        sys.stdout.write("\n")
+        return
+
+    rendered = _render_directives_page_str(
+        page, total_pages, page_items, len(records), snapshot
+    )
+    sys.stdout.write(rendered)
+
+
 def render_startup_slice(conn: sqlite3.Connection, db_size: int = 0) -> str:
     """Digest for a fresh session, never longer than SLICE_MAX_CHARS.
 
@@ -903,25 +1251,27 @@ def render_startup_slice(conn: sqlite3.Connection, db_size: int = 0) -> str:
         text = re.sub(r"^\s*\d{4}-\d{2}-\d{2}[.,:;]?\s+", "", str(text or ""))
         return f"- #{oid} {day(epoch)} {_clip(text, limit)}"
 
-    section(
-        "Standing rules and owner orders, newest first", 1600,
-        [
-            dated(oid, ts, text, 170)
-            for oid, ts, text in conn.execute(
-                f"""
-                SELECT p.object_id, p.effective_from AS ts, p.policy_name || ': ' || p.policy_text
-                FROM policies p
-                WHERE p.status IN ('active','locked') AND {_live_sql('p', validity=False)}
-                UNION ALL
-                SELECT c.object_id, c.recorded_at, c.statement
-                FROM claims c
-                WHERE c.status = 'active' AND c.claim_type = 'rule' AND {_live_sql('c')}
-                ORDER BY ts DESC, 1 DESC
-                """
-            )
-        ],
-        "memgraph recall \"<topic>\" --type policy,claim",
-    )
+    directives = collect_live_directives(conn)
+    if directives:
+        directives_footer = (
+            f"- Full untruncated text of all {len(directives)} directives:"
+            " memgraph/memgraph directives --page 1"
+        )
+        section(
+            "Standing rules and owner orders, newest first",
+            max(400, 1600 - len(directives_footer) - 1),
+            [
+                dated(
+                    r["object_id"],
+                    r["timestamp"],
+                    f"{r['title']}: {r['text']}" if r["title"] else r["text"],
+                    170,
+                )
+                for r in directives
+            ],
+            "memgraph recall \"<topic>\" --type policy,claim",
+        )
+        out.append(directives_footer)
     for title, status, budget in (
         ("Recent decisions", "active", 1000),
         ("Proposed, not yet adopted", "proposed", 300),
@@ -1433,6 +1783,45 @@ def _recall_invalidation_sources(
     for target_object_id, source_object_id in rows:
         result.setdefault(int(target_object_id), []).append(int(source_object_id))
     return result
+
+
+def _recall_directive_texts(
+    conn: sqlite3.Connection,
+    by_id: Dict[int, Tuple[Any, ...]],
+) -> Dict[int, str]:
+    """Fetch full original text for live policy and claim(rule) recall hits."""
+    policy_ids: List[int] = []
+    claim_ids: List[int] = []
+    for oid, row in by_id.items():
+        otype = row[1]
+        if otype == "policy":
+            policy_ids.append(oid)
+        elif otype == "claim":
+            claim_ids.append(oid)
+
+    full_texts: Dict[int, str] = {}
+
+    if policy_ids:
+        marks = ",".join("?" * len(policy_ids))
+        for oid, policy_text in conn.execute(
+            f"SELECT object_id, policy_text FROM policies WHERE object_id IN ({marks})",
+            policy_ids,
+        ).fetchall():
+            text = str(policy_text or "")
+            if text:
+                full_texts[int(oid)] = text
+
+    if claim_ids:
+        marks = ",".join("?" * len(claim_ids))
+        for oid, statement in conn.execute(
+            f"SELECT object_id, statement FROM claims WHERE object_id IN ({marks}) AND claim_type = 'rule'",
+            claim_ids,
+        ).fetchall():
+            text = str(statement or "")
+            if text:
+                full_texts[int(oid)] = text
+
+    return full_texts
 
 
 def _recall_retired_ids(conn: sqlite3.Connection, object_ids: Sequence[int]) -> Set[int]:
@@ -2078,6 +2467,7 @@ def cmd_recall(args: argparse.Namespace) -> None:
     source_metadata = _recall_source_metadata(conn, ids)
     invalidation_sources = _recall_invalidation_sources(conn, ids)
     retired_ids = _recall_retired_ids(conn, ids)
+    directive_texts = _recall_directive_texts(conn, by_id)
     ranked_scores = _rank_recall_scores(ordered, source_metadata)
 
     hits: List[Dict[str, Any]] = []
@@ -2091,11 +2481,15 @@ def cmd_recall(args: argparse.Namespace) -> None:
             continue
         if status:
             summary, body, tags = _status_texts(summary, body, tags, status, agent)
+        if oid in directive_texts:
+            text_fields = {"summary": directive_texts[oid]}
+        else:
+            text_fields = _recall_text(oid, "summary", summary, body)
         hit = {
             "object_id": int(oid),
             "object_type": otype,
             "title": title,
-            **_recall_text(oid, "summary", summary, body),
+            **text_fields,
             "tags": tags,
             "score": round(float(adjusted_score), 6),
             "raw_score": round(float(raw_score), 6),
@@ -5683,6 +6077,29 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument("--only", metavar="BLOCK,BLOCK",
                     help="print only these blocks of the json dump")
     sc.set_defaults(func=cmd_session_context)
+
+    # directives
+    dr = sub.add_parser(
+        "directives",
+        help="Print paginated full-text standing policies and rules (pure SQL, read-only)",
+    )
+    dr.add_argument("--page", type=int, default=1, help="1-indexed page number (default 1)")
+    dr.add_argument(
+        "--byte-limit",
+        type=int,
+        default=DIRECTIVES_DEFAULT_BYTE_LIMIT,
+        help=(
+            f"strict UTF-8 byte ceiling per rendered text page "
+            f"(default {DIRECTIVES_DEFAULT_BYTE_LIMIT}, minimum {DIRECTIVES_MIN_BYTE_LIMIT})"
+        ),
+    )
+    dr.add_argument(
+        "--format",
+        choices=["text", "json"],
+        default="text",
+        help="text (default) or json",
+    )
+    dr.set_defaults(func=cmd_directives)
 
     # recall
     rc = sub.add_parser("recall", help="Hybrid FTS+vector recall")

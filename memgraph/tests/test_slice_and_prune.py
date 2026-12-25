@@ -255,7 +255,7 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         self.assertEqual(MEMGRAPH.archived_fact_matches(self.db, "совсем другая тема"), 0)
 
     def test_a_text_shown_in_part_says_so_and_show_prints_it_whole(self) -> None:
-        long, short = "насос " + "я" * 900, "насос стоит\nна входе"
+        long, short = "насос " + "я" * 1900, "насос стоит\nна входе"
         whole, part = self._claim("fact", short, 1), self._claim("fact", long, 1)
         _git(self.repo, "init", "-q")
         self._write("docs/pump.md", "# Насос\n\nКоротко.\n\n## Подробно\n\n" + "насос " * 100)
@@ -273,8 +273,10 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         hits = recall()
         self.assertEqual((hits[whole]["summary"], "truncated" in hits[whole]), (short, False))
         self.assertEqual((hits[own]["summary"], "truncated" in hits[own]), ("Меняем.", False))
+        self.assertIn("summary_only", hits[own])
+        self.assertIn(f"show {own}", hits[own]["summary_only"])
         self.assertEqual((hits[part]["summary"], hits[part]["truncated"]),
-                         (long[:400] + "…", f"400 of 906 characters, whole text: show {part}"))
+                         (long[:1500] + "…", f"1500 of 1906 characters, whole text: show {part}"))
         self.assertEqual(self._run_cli("show", str(part))["object"]["typed"]["statement"], long)
         sections = [hits[row[0]] for row in self.db.execute("SELECT object_id FROM chunks ORDER BY chunk_order")]
         self.assertNotIn("truncated", sections[0])
@@ -287,15 +289,15 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         hits = recall("--archived")
         self.assertEqual((hits[whole]["text"], "truncated" in hits[whole]), (short, False))
         self.assertEqual((hits[part]["text"], hits[part]["truncated"]),
-                         (long[:400] + "…", f"400 of 906 characters, whole text: show {part}"))
+                         (long[:1500] + "…", f"1500 of 1906 characters, whole text: show {part}"))
 
     def test_a_record_without_a_summary_is_shown_by_its_text(self) -> None:
         with mock.patch.object(MEMGRAPH, "call_embed", return_value=[0.0]):
-            long = self._run_cli("open-run", "--boundary", "насос " + "я" * 900)["object_id"]
+            long = self._run_cli("open-run", "--boundary", "насос " + "я" * 1900)["object_id"]
             short = self._run_cli("open-run", "--boundary", "насос стоит")["object_id"]
             hits = {h["object_id"]: h for h in self._run_cli("recall", "насос")["hits"]}
         self.assertEqual((hits[long]["summary"], hits[long]["truncated"]),
-                         ("насос " + "я" * 394 + "…", f"400 of 906 characters, whole text: show {long}"))
+                         ("насос " + "я" * 1494 + "…", f"1500 of 1906 characters, whole text: show {long}"))
         self.assertEqual((hits[short]["summary"], "truncated" in hits[short]), ("насос стоит", False))
 
     def test_show_prints_each_text_once_and_keeps_what_only_the_index_says(self) -> None:

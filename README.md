@@ -77,6 +77,7 @@ esac
 ./venv/bin/python scripts/bootstrap.py --target ..
 cd ..
 memgraph/memgraph session-context
+memgraph/memgraph directives --page 1
 ```
 
 Windows PowerShell:
@@ -93,7 +94,13 @@ Copy-Item $src vendor\vec0.dll
 venv\Scripts\python.exe scripts\bootstrap.py --target ..
 cd ..
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 directives --page 1
 ```
+
+If directives span more than one page, continue with the printed next-page
+command through `end of directives`. After automatic or manual context
+compression, reread the complete project `AGENTS.md` through its end marker and
+repeat the startup read.
 
 For full setup details, including Claude SessionStart and Codex `AGENTS.md`
 startup rules, read `memgraph/install/README.md`.

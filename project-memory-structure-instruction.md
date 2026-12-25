@@ -59,7 +59,7 @@ markdown/json файлов, никаких параллельных «памят
    `recall` отдаёт пустоту, и агент делает вывод, что память бесполезна, — и
    перестаёт ею пользоваться. Пустой recall обучает игнорировать память.
 3. **Принуждение.** Явное правило записи «по ходу работы» (см. шаблон
-   `AGENTS.md`, раздел Memory) с перечнем моментов записи. Без него
+   `AGENTS.md`, блок MEMORY WRITE CADENCE) с перечнем моментов записи. Без него
    агент копит всё на финал и обычно не пишет вовсе.
 
 Эти три механизма закладываются при bootstrap, а не добавляются после того, как
@@ -308,28 +308,70 @@ verdict, blocker, handoff или итог шага, он пишет это в `.
 ```markdown
 # Agent Operating Instructions
 
-Rules only, under 20 KB: Codex reads 32 KiB of project instructions, Antigravity
-24,000 bytes, and the rest is cut silently. A rare procedure goes to a skill or
-to `docs/`; owner quotes go to memory; product, architecture, content, platform,
-business rules and roadmap go to `docs/spec.md` and approved documents. Missing
-product documents are `UNKNOWN`, not permission to invent them. `CLAUDE.md` is
-exactly one line, `@AGENTS.md`; edit only this file.
+FIRST RULE: operational state, work progress, evidence, blockers, review
+verdicts, status, handoffs, gotchas, and run memory live only in
+`.agent/memory.db` through `memgraph`. Do not write operational state into
+specs, PRDs, control docs, role files, or `.agent/tasks/<TASK_ID>/spec.md`; the
+task spec is only the initial frozen plan before coder handoff.
+
+CLAUDE_POINTER_RULE: `CLAUDE.md` is not a duplicate runtime prompt. It must
+contain exactly one line: `@AGENTS.md`. `AGENTS.md` is the canonical editable
+agent instruction file. When these instructions change, update `AGENTS.md`
+only.
+
+COLLABORATION RULE: when more than one agent works the project, fix the
+lead/reviewer and orchestrator/executor lanes explicitly and keep the tool
+boundary asymmetric if the setup requires it. Coordination that the user has
+not delegated to direct agent-to-agent calls passes through the user as concise
+assignments, corrections, reviews, or next-step instructions. No agent kills or
+manages another agent's processes unless the user explicitly asks.
+
+FLOW CODE RULE: all new task titles, task specs, handoffs, closeouts, reviews,
+blockers, reports, and next-step instructions use a single human-readable
+`[wf-code=####]` as the only workflow identifier. The code is assigned by the
+user's instruction, the handoff, or the lane's own sequence; it is never
+derived from memgraph numeric workflow IDs, run IDs, object IDs, or other DB
+numbers. If a DB tool emits numeric identifiers while handling `[wf-code=####]`,
+keep them internal and continue using only `[wf-code=####]`.
+
+Status: project-agnostic runtime instructions. Product, architecture, content,
+platform, business rules and roadmap belong in `docs/spec.md` and approved
+documents. Missing product documents are `UNKNOWN`, not permission to invent
+them. Owner orders and accepted decisions are recorded verbatim and dated only
+in memory; an ordinary task is not a policy, and an agent decision never becomes
+an owner order.
 
 ## Startup
 
 Before non-trivial work:
 
 1. `git status --short --branch`.
-2. If `.agent/memory.db` exists and no hook has already shown the startup slice,
-   run `memgraph/memgraph session-context` (Windows: `powershell.exe -NoProfile
-   -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context`). It is a
-   digest of up to 6,000 characters, not the whole memory.
+2. If `.agent/memory.db` is absent, the memory skill is idle. If it exists and no
+   hook has already shown the startup slice, run `memgraph/memgraph session-context`
+   (Windows: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File
+   memgraph/memgraph.ps1 session-context`). It is a digest of up to 6,000
+   characters, not the whole memory; then read `memgraph/memgraph directives --page 1`
+   and every next page until `end of directives`.
 3. `memgraph recall "<topic>"` on the task at hand, and again before each new
-   phase of work, not before every step; `memgraph show <id>` for a record you
-   rely on.
+   phase of work, not before every step; run `memgraph show <id>` before relying
+   on a record marked `summary_only` or `truncated`.
 4. Read the source documents the task touches, in source-hierarchy order.
 5. Classify the lane, branch, worktree, open task/run records, dirty files, owned
    files, forbidden files, and the next safe action.
+
+After automatic or manual context compression, reread this complete `AGENTS.md`
+through `<!-- END OF AGENTS.md -->`; if the DB exists, repeat step 2.
+
+## Continuation Discipline
+
+If the project is not complete and no active task remains, do not end with a
+passive status-only response. State the next safe options for continuation,
+ordered by practical priority, and identify which option can start immediately.
+
+Every readiness, status, blocker, or "not complete" report must include the
+next executable step or concrete handoff prompt in the same response. A
+status-only answer is invalid unless the project is complete or a real blocker
+prevents any next action.
 
 ## Source Hierarchy
 
@@ -426,35 +468,48 @@ connectivity, storage, auth, cron/scheduler, generated-output paths. Paper plans
 are not proof. If two planned cycles are coupled, stop and supersede the plan
 before opening more implementation work.
 
-## Roles
+## Role Cycle
 
-Default for a non-trivial logical task: lead, executor, fresh reviewer.
+For every non-trivial logical task:
 
-- **Lead** reads sources, opens and closes memory records, freezes the task spec
-  (scope, owned and forbidden files, checks), classifies blockers, verifies the
-  result personally.
-- **Executor** edits only the owned files; a needed file outside them stops the
-  work until the task is updated.
-- **Reviewer** has fresh context, is read-only, and returns only `PASS`, `FAIL` or
-  `UNKNOWN`. Findings go to a fixer who edits only the affected owned files; the
-  impacted tests are then rerun independently, followed by a fresh review.
+```txt
+orchestrator -> task-spec-freezer -> coder -> integration test runner ->
+fresh reviewer -> fixer if needed -> impacted tests -> fresh reviewer ->
+logical reviewer-lead
+```
 
-High-risk work (the boundaries listed above, money, security, data loss) uses the
-full cycle: orchestrator, task-spec-freezer, coder, integration test runner, fresh
-reviewer, fixer if needed, impacted tests, fresh reviewer, logical reviewer-lead.
-The freezer writes only the spec; the test runner and the reviewer-lead are
-read-only for repo files and record evidence in memory.
+The cycle ends only on a real blocker or after the declared logical block is
+verified, reviewed, recorded, committed and pushed. High-risk work (money,
+security, data loss, or the boundaries named above) uses the full cycle; a
+prototype or research task may use only the roles that its accepted scope needs.
+
+## Role Boundaries
+
+- **Lead/orchestrator** reads sources, opens/closes memory records, freezes the
+  task spec (scope, owned and forbidden files, checks), classifies blockers, and
+  verifies the result personally.
+- **Task-spec-freezer** writes only the task spec before coder handoff.
+- **Coder/builder** edits only owned implementation files listed in the frozen
+  spec.
+- **Test-runner/verifier** is read-only for repo files and records significant
+  evidence in memory.
+- **Reviewer** has fresh context, is read-only, and returns only `PASS`, `FAIL`,
+  or `UNKNOWN`.
+- **Fixer** edits only directly affected owned files, then stops for independent
+  impacted tests and a fresh review.
 
 No role may normalize a boundary violation into `PASS`. The builder does not
 collect or package reviewer evidence. Fixer sanity checks do not replace
-independent tests. When several agents work the project, fix the lanes and the tool
-boundary explicitly; coordination the user has not delegated to direct
-agent-to-agent calls passes through the user. No agent kills or manages another
-agent's processes unless the user explicitly asks.
+independent tests. Reviewers assess realistic code and user behavior and their
+consequences; they do not invent implausible or purely theoretical cases as
+findings or acceptance blockers.
 
-New task titles, specs, handoffs, reviews, blockers and reports use one readable
-`[wf-code=####]`, assigned by the user, the handoff or the lane's own sequence,
-never derived from numeric DB ids. The project may define prefix semantics.
+## Memgraph Output Hygiene
+
+Never stream raw memgraph stdout/stderr, configuration, headers, URLs with query
+or fragment, credentials, or exception bodies into a transcript. Construct a
+sanitized report from necessary non-secret fields; inspect failure and retry paths
+with the same care as success.
 
 ## Finish The Loop
 
@@ -501,6 +556,8 @@ generated commands record `git status --short` before and after.
 Before claiming completion rerun the required verification and report commands,
 exit codes, changed files, `[wf-code=####]`, skipped or unknown checks, and
 residual risk.
+
+<!-- END OF AGENTS.md -->
 ```
 
 Проектные дополнения к `AGENTS.md` допускаются только когда это настоящие
@@ -576,13 +633,16 @@ failure cases; требуемые тесты и проверки; evidence, ко
   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context` на Windows в начале работы;
   срез не длиннее 6 000 символов, чтобы его целиком получили Claude, Codex и
   Antigravity; полную выгрузку (`--format json`) в сессию не печатать, только
-  нужные блоки: `session-context --only top_open_wf,open_runs`;
-- точечный `memgraph/memgraph recall "<query>"` перед нетривиальной работой; ответ
-  показывает не больше 400 символов текста каждой записи (краткое описание, а без
-  него начало основного текста); текст, показанный не целиком, помечен полем
-  `truncated`, полностью и без повторов его печатает `memgraph/memgraph show <id>`;
-  статус задачи, `run` и `tranche` обе команды берут из строки в базе, а не из текста
-  индекса;
+  нужные блоки: `session-context --only top_open_wf,open_runs`. Затем, если БД
+  существует, читать `directives --page 1` и следующие страницы до `end of
+  directives`; после автоматического или ручного сжатия контекста заново читать
+  весь `AGENTS.md` до маркера конца и повторять этот старт;
+- точечный `memgraph/memgraph recall "<query>"` перед нетривиальной работой;
+  `policy` и `claim(rule)` возвращаются полным оригиналом, остальные записи —
+  превью до 1 500 символов. Поля `truncated` и `summary_only` требуют
+  `memgraph/memgraph show <id>`; статус задачи, `run` и `tranche` обе команды
+  берут из строки в базе, а не из текста индекса. Полные живые policies и rules
+  читаются постранично через `memgraph/memgraph directives --page N`;
 - write-хелперы для decisions, claims, gotchas, workflow status, reviews,
   blockers и принятого завершения задачи;
 - никогда не писать строки в БД вручную;
@@ -808,8 +868,10 @@ evidence-файлы под `.agent/tasks/**`; папки сырого вывод
    - Windows: `memgraph\venv\Scripts\python.exe memgraph\scripts\bootstrap.py --target <repo>`
 6. Добавить `OPENAI_API_KEY` в локальный `.env`; задокументировать в
    `.env.example`.
-7. Выполнить `memgraph/memgraph session-context` на macOS/Linux или
-   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context` на Windows.
+7. Выполнить `memgraph/memgraph session-context`, затем `memgraph/memgraph
+   directives --page 1` и следующие страницы до `end of directives` на
+   macOS/Linux; на Windows использовать тот же подкомандный аргумент через
+   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1`.
 8. Проверить подачу: открыть свежую Claude или Codex-сессию в репозитории и
    убедиться, что `session-context` доступен. Если нет — чинить команду
    startup-интеграции, путь или политику оболочки, пока не сработает.
