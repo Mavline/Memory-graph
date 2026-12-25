@@ -341,17 +341,26 @@ them. Owner orders and accepted decisions are recorded verbatim and dated only
 in memory; an ordinary task is not a policy, and an agent decision never becomes
 an owner order.
 
-## Startup
+## Authority and startup
 
-Before non-trivial work:
+Only the owner changes goals, limits, acceptance criteria or approval rules.
+Choose implementation methods within the task. Questions and criticism grant
+no permission to change rules. Change instructions, specifications, preferences,
+roles, agent settings and hooks only on an explicit request for the named change.
+This also applies to shell commands, scripts and Git. Machine-wide instructions
+with explicit priority take precedence.
+
+On startup, resume, reset and after compaction:
 
 1. `git status --short --branch`.
-2. If `.agent/memory.db` is absent, the memory skill is idle. If it exists and no
-   hook has already shown the startup slice, run `memgraph/memgraph session-context`
+   Check the complete AGENTS.md through its final marker. Read missing text from disk.
+2. If `.agent/memory.db` is absent, the memory skill is idle. With a database,
+   obtain the current digest from the startup hook or run `memgraph/memgraph session-context`
    (Windows: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File
    memgraph/memgraph.ps1 session-context`). It is a digest of up to 6,000
-   characters, not the whole memory; then read `memgraph/memgraph directives --page 1`
-   and every next page until `end of directives`.
+   characters. Even if a hook supplied the digest, read
+   `memgraph/memgraph directives --page 1` and all following pages in order to
+   `end of directives`. Check page numbers and restart at page one if the snapshot changes.
 3. `memgraph recall "<topic>"` on the task at hand, and again before each new
    phase of work, not before every step; run `memgraph show <id>` before relying
    on a record marked `summary_only` or `truncated`.
@@ -359,8 +368,7 @@ Before non-trivial work:
 5. Classify the lane, branch, worktree, open task/run records, dirty files, owned
    files, forbidden files, and the next safe action.
 
-After automatic or manual context compression, reread this complete `AGENTS.md`
-through `<!-- END OF AGENTS.md -->`; if the DB exists, repeat step 2.
+After automatic or manual context compression, repeat the full startup sequence.
 
 ## Continuation Discipline
 
@@ -398,7 +406,9 @@ control docs, role files, or the task spec, which is only the initial frozen pla
 record: which future session breaks without it? Record:
 
 - an owner order or decision: verbatim, dated, at once (`write-policy` or
-  `write-claim --type rule` for a standing one; `--valid-until` for one with an end);
+  `write-claim --type rule` for a standing one). Preserve the original source.
+  Close one-off tasks on completion or cancellation and use `--valid-until` only
+  for a real deadline. Keep agent decisions separate from the owner's words.
 - a non-trivial decision or pivot (`write-decision`), and when it replaces an
   earlier one, `--relation supersedes --relates-to <old id>` in the same command;
 - a verified finding that changes what is done next, a trap (`--type gotcha|risk`),
