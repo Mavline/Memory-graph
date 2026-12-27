@@ -32,7 +32,7 @@ CREATE TABLE meta (
 
 INSERT INTO meta(key, value) VALUES
   ('schema_version', '3'),
-  ('governance_schema_version', '3'),
+  ('governance_schema_version', '4'),
   ('holds_audit_status', 'verified'),
   ('storage', 'sqlite-memory-graph'),
   ('raw_layer', 'enabled'),
@@ -637,6 +637,13 @@ CREATE TABLE IF NOT EXISTS owner_utterances (
   origin_db TEXT NOT NULL DEFAULT '',
   origin_ref TEXT NOT NULL DEFAULT '',
   session_log_ref TEXT NOT NULL DEFAULT '',
+  session_log_event TEXT NOT NULL DEFAULT '',
+  owner_event_at INTEGER,
+  question_hash TEXT NOT NULL DEFAULT '',
+  parse_status TEXT NOT NULL DEFAULT 'raw' CHECK (
+    parse_status IN ('raw', 'parsed_complete')
+  ),
+  expected_parts_digest TEXT NOT NULL DEFAULT '',
   verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
     verification_level IN ('verified', 'declared', 'legacy')
   ),
@@ -663,6 +670,7 @@ CREATE TABLE IF NOT EXISTS record_provenance (
   origin_id INTEGER,
   origin_ref TEXT NOT NULL DEFAULT '',
   session_log_ref TEXT NOT NULL DEFAULT '',
+  owner_event_at INTEGER,
   utterance_id INTEGER REFERENCES owner_utterances(id) ON DELETE SET NULL,
   verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
     verification_level IN ('verified', 'declared', 'legacy')
@@ -731,6 +739,7 @@ CREATE TABLE IF NOT EXISTS holds (
   origin_id INTEGER,
   origin_ref TEXT NOT NULL DEFAULT '',
   session_log_ref TEXT NOT NULL DEFAULT '',
+  owner_event_at INTEGER,
   utterance_id INTEGER REFERENCES owner_utterances(id) ON DELETE SET NULL,
   verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
     verification_level IN ('verified', 'declared', 'legacy')
@@ -768,7 +777,13 @@ CREATE TABLE IF NOT EXISTS approvals (
   origin_db TEXT NOT NULL DEFAULT '',
   origin_id INTEGER,
   origin_ref TEXT NOT NULL DEFAULT '',
+  root_origin_db TEXT NOT NULL DEFAULT '',
+  root_origin_ref TEXT NOT NULL DEFAULT '',
   session_log_ref TEXT NOT NULL DEFAULT '',
+  session_log_event TEXT NOT NULL DEFAULT '',
+  owner_event_at INTEGER,
+  question_verified INTEGER NOT NULL DEFAULT 0,
+  matched_source_text TEXT NOT NULL DEFAULT '',
   utterance_id INTEGER REFERENCES owner_utterances(id) ON DELETE SET NULL,
   verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
     verification_level IN ('verified', 'declared', 'legacy')
@@ -787,6 +802,8 @@ CREATE TABLE IF NOT EXISTS approvals (
   execution_claimed_by TEXT NOT NULL DEFAULT '',
   resolved_at INTEGER,
   resolution_note TEXT NOT NULL DEFAULT '',
+  reconciliation_required INTEGER NOT NULL DEFAULT 0,
+  reconciliation_note TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );

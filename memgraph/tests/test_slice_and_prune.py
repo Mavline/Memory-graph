@@ -744,60 +744,93 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         self.addCleanup(log_dir.cleanup)
         log_file = Path(log_dir.name) / "owner-session.jsonl"
         ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now + 60))
+        sup_text = f"Замени правило #{old}: новое правило взамен #{old}"
+        ret_text = f"Восстанови правило #{old}, замена была ошибочной."
+        sup_text2 = f"Повторно замени правило #{old} новым правилом."
         log_file.write_text(
             json.dumps({
                 "type": "USER_INPUT",
                 "source": "USER_EXPLICIT",
                 "created_at": ts_iso,
-                "content": f"Новое правило взамен #{old}",
+                "content": f"<USER_REQUEST>\n{sup_text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nLocal time\n</ADDITIONAL_METADATA>",
             }, ensure_ascii=False)
             + "\n"
             + json.dumps({
                 "type": "USER_INPUT",
                 "source": "USER_EXPLICIT",
                 "created_at": ts_iso,
-                "content": f"Восстанови правило #{old}, замена была ошибочной.",
+                "content": f"<USER_REQUEST>\n{ret_text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nLocal time\n</ADDITIONAL_METADATA>",
+            }, ensure_ascii=False)
+            + "\n"
+            + json.dumps({
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "created_at": ts_iso,
+                "content": f"<USER_REQUEST>\n{sup_text2}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nLocal time\n</ADDITIONAL_METADATA>",
             }, ensure_ascii=False)
             + "\n",
             encoding="utf-8",
         )
-        old_env = os.environ.get("MEMGRAPH_TEST_SESSION_LOG_ROOT")
-        os.environ["MEMGRAPH_TEST_SESSION_LOG_ROOT"] = log_dir.name
-        self.addCleanup(
-            lambda: os.environ.pop("MEMGRAPH_TEST_SESSION_LOG_ROOT", None)
-            if old_env is None
-            else os.environ.__setitem__("MEMGRAPH_TEST_SESSION_LOG_ROOT", old_env)
-        )
-        owner_edge = (
-            *edge,
-            "--actor", "owner",
-            "--reason", "newer owner rule replaces old",
-            "--verify-session-log", str(log_file),
-            "--auth-verbatim", f"Новое правило взамен #{old}",
-        )
+        p_roots = mock.patch.object(MEMGRAPH, "_trusted_transcript", side_effect=lambda path: path.parent == Path(log_dir.name).resolve())
+        p_roots.start()
+        self.addCleanup(p_roots.stop)
+
         # Agent cannot link supersedes onto an owner rule
         _, code_wr = self._run_cli_expect_exit("write-relation", *edge)
         self.assertEqual(code_wr, 3)
-        self._run_cli("write-relation", *owner_edge)
+        # Bare --verify-session-log shortcut on write-relation is rejected (requires scoped approval!)
+        _, code_bare = self._run_cli_expect_exit(
+            "write-relation", *edge, "--actor", "owner", "--reason", "bare log",
+            "--verify-session-log", str(log_file), "--auth-verbatim", sup_text,
+        )
+        self.assertEqual(code_bare, 3)
+
+        # Targeted verified approval authorizes write-relation
+        app_sup = self._run_cli(
+            "create-approval", "--actor", "owner", "--action", "supersede_directive",
+            "--question", f"Заменить правило #{old}?", "--answer", sup_text,
+            "--params", json.dumps({"target_id": old}),
+            "--verify-session-log", str(log_file),
+        )
+        self._run_cli(
+            "write-relation", *edge, "--actor", "owner",
+            "--reason", "newer owner rule replaces old",
+            "--approval-id", str(app_sup["approval_id"]),
+        )
         # Agent retraction of a supersedes edge on an owner rule must be rejected.
         err, code = self._run_cli_expect_exit("retract-relation", *edge)
         self.assertEqual(code, 3)
         self.assertIn("authority violation", err["error"])
-        # Owner-authorized retraction requires externally verified owner authorization.
+        # Owner-authorized retraction requires targeted verified approval.
+        app_ret = self._run_cli(
+            "create-approval", "--actor", "owner", "--action", "retract_relation",
+            "--question", f"Восстановить правило #{old}?", "--answer", ret_text,
+            "--params", json.dumps({"target_id": old}),
+            "--verify-session-log", str(log_file),
+        )
         self.assertEqual(
             self._run_cli(
                 "retract-relation",
                 *edge,
                 "--actor", "owner",
                 "--reason", "mistaken supersede edge",
-                "--verify-session-log", str(log_file),
-                "--auth-verbatim", f"Восстанови правило #{old}, замена была ошибочной.",
+                "--approval-id", str(app_ret["approval_id"]),
             )["retracted"],
             1,
         )
         self.assertIn("Старое правило", MEMGRAPH.render_startup_slice(self.db))
 
-        self._run_cli("write-relation", *owner_edge)
+        app_sup2 = self._run_cli(
+            "create-approval", "--actor", "owner", "--action", "supersede_directive",
+            "--question", f"Повторно заменить правило #{old}?", "--answer", sup_text2,
+            "--params", json.dumps({"target_id": old}),
+            "--verify-session-log", str(log_file),
+        )
+        self._run_cli(
+            "write-relation", *edge, "--actor", "owner",
+            "--reason", "newer owner rule replaces old again",
+            "--approval-id", str(app_sup2["approval_id"]),
+        )
 
         self.assertNotIn("Старое правило", MEMGRAPH.render_startup_slice(self.db))
         self.assertEqual(self.db.execute("SELECT status, retracted_at FROM relations").fetchall(),
@@ -870,8 +903,20 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
                 "write-policy", "--name", "этапы", "--retires", "1",
                 "--retirement-reason", "неверный id", *text,
             )
+            answer = f"Замени правило #{old}."
+            with tempfile.TemporaryDirectory() as temp:
+                log = Path(temp) / "owner.jsonl"
+                log.write_text(json.dumps({"type":"USER_INPUT", "source":"USER_EXPLICIT",
+                    "created_at":time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now + 60)),
+                    "content":answer}), encoding="utf-8")
+                with mock.patch.object(MEMGRAPH, "_trusted_transcript", side_effect=lambda path: path == log.resolve()):
+                    app = self._run_cli(
+                        "create-approval", "--actor", "owner", "--action", "retire_policy",
+                        "--question", f"Заменить правило #{old}?", "--answer", answer,
+                        "--params", json.dumps({"target_id":old}), "--verify-session-log", str(log))
             new = self._run_cli(
                 "write-policy", "--name", "этапы", "--retires", str(old),
+                "--approval-id", str(app["approval_id"]),
                 "--retirement-reason", "владелец заменил правило", *text,
             )
         self.assertEqual(new["retired"], "каждый шаг")
