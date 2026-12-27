@@ -32,7 +32,7 @@ CREATE TABLE meta (
 
 INSERT INTO meta(key, value) VALUES
   ('schema_version', '3'),
-  ('governance_schema_version', '4'),
+  ('governance_schema_version', '5'),
   ('holds_audit_status', 'verified'),
   ('storage', 'sqlite-memory-graph'),
   ('raw_layer', 'enabled'),
@@ -784,6 +784,7 @@ CREATE TABLE IF NOT EXISTS approvals (
   owner_event_at INTEGER,
   question_verified INTEGER NOT NULL DEFAULT 0,
   matched_source_text TEXT NOT NULL DEFAULT '',
+  decision_json TEXT NOT NULL DEFAULT '',
   utterance_id INTEGER REFERENCES owner_utterances(id) ON DELETE SET NULL,
   verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
     verification_level IN ('verified', 'declared', 'legacy')

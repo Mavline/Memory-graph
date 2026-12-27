@@ -87,7 +87,7 @@ orchestration_events(object_id, event_type∈<~35 types>, happened_at, run_id?, 
 generated_views(object_id, view_name UNIQUE, title, body, generated_at, source_query)
 ```
 
-## Governance tables (schema v3 / governance v4 — additive via `memgraph migrate`)
+## Governance tables (schema v3 / governance v5 — additive via `memgraph migrate`)
 
 ```
 owner_utterances(id PK, actor='owner', source_session, source_ref, full_verbatim, dedup_key,
@@ -121,7 +121,7 @@ holds(id PK, source_object_id?, project, operations_json JSON-array, reason, ver
 approvals(id PK, source_object_id?, project, action, operation, params_json JSON-object,
           question_text, owner_answer_verbatim, consent_key, source_ref, origin_db,
           origin_id?, origin_ref, root_origin_db, root_origin_ref, session_log_ref,
-          session_log_event, owner_event_at?, question_verified, matched_source_text,
+          session_log_event, owner_event_at?, question_verified, matched_source_text, decision_json,
           utterance_id?, verification_level, verified_at?, max_amount?, currency, valid_until?,
           status∈{available,reserved,consumed,unknown,cancelled,expired},
           reserved_by, reserved_at?, reservation_token, execution_claimed_at?,
@@ -130,6 +130,11 @@ approvals(id PK, source_object_id?, project, action, operation, params_json JSON
           UNIQUE(origin_db, origin_ref) WHERE origin_db!='' AND origin_ref!=''
           UNIQUE(consent_key) WHERE consent_key!=''
 ```
+
+The empty default of `decision_json` preserves previous rows as evidence only.
+A bound decision stores the source basis and normalized project, action, operation,
+params, max_amount, currency and valid_until. The original event and consent key
+are copied unchanged when forwarding an approval.
 
 ## Indexing surface (read surface)
 

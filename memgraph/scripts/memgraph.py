@@ -119,7 +119,7 @@ PRUNE_PROCESS_DAYS = 30
 ARCHIVED_SPEC_ROLE = "task_spec_archived"
 GITHUB_FILE_LIMIT = 100 * 1024 * 1024
 
-GOVERNANCE_SCHEMA_VERSION = "4"
+GOVERNANCE_SCHEMA_VERSION = "5"
 GOVERNANCE_TABLES = (
     "owner_utterances",
     "record_provenance",
@@ -186,6 +186,7 @@ GOVERNANCE_EXTRA_COLUMNS: Dict[str, Sequence[Tuple[str, str]]] = {
         ("owner_event_at", "INTEGER"),
         ("question_verified", "INTEGER NOT NULL DEFAULT 0"),
         ("matched_source_text", "TEXT NOT NULL DEFAULT ''"),
+        ("decision_json", "TEXT NOT NULL DEFAULT ''"),
         ("utterance_id", "INTEGER REFERENCES owner_utterances(id) ON DELETE SET NULL"),
         ("execution_claimed_at", "INTEGER"),
         ("execution_claimed_by", "TEXT NOT NULL DEFAULT ''"),
@@ -256,25 +257,21 @@ VALID_OBSOLETE_CLOSURE_TYPES = (
     "out_of_scope_verified",
     "target_unavailable",
 )
-_OBJECTIVE_CLOSURE_EVIDENCE_RE = re.compile(
-    r"(?:закрыт[аоы]?|снят[аоы]?\s+с\s+публикац|удален[аоы]?|удал[её]н|ист[её]к\w*|"
-    r"заполнен[аоы]?|архив\w*|дубликат|уже\s+(?:подан|отправлен|выполнен)|"
-    r"не\s+принима\w*\s+(?:заяв|отклик)|404\b|not\s+found|closed\b|removed\b|"
-    r"expired\b|filled\b|archived\b|duplicate\b|already\s+applied|"
-    r"no\s+longer\s+accepting|cancelled\s+by|canceled\s+by|out\s+of\s+scope|"
-    r"ниже\s+порога|санкционн)",
-    re.I,
-)
+# Whole external statuses. A word inside an explanation is never a closure.
+_CLOSURE_STATUSES = {
+    "closed_by_external": {"вакансия закрыта", "вакансия закрыта работодателем",
+                           "вакансия снята с публикации работодателем", "closed by employer",
+                           "closed", "no longer accepting applications", "expired", "filled"},
+    "already_applied": {"отклик уже отправлен", "already applied"},
+    "duplicate": {"дубликат", "duplicate", "dup"},
+    "out_of_scope_verified": {"вне согласованных критериев", "out of scope"},
+    "target_unavailable": {"объявление удалено", "404", "404 not found", "removed"},
+}
 _USER_REQUEST_TAG_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
 _INFO_REQUEST_OPENING_RE = re.compile(
     r"^(?:покажи|напомни|расскажи|объясни|скажи|подскажи|проверь\s+статус|"
     r"какой|какая|какие|каков|когда|почему|зачем|где|кто|как|что\s+(?:с|там|происходит)|"
     r"на\s+ч[её]м\s+остановил|show\b|remind\b|tell\s+me\b|explain\b|what\b|when\b|why\b|where\b|who\b|how\b)",
-    re.I,
-)
-_LEADING_REFUSAL_RE = re.compile(
-    r"^(?:нет\b|неа\b|не\s+надо\b|не\s+нужно\b|нельзя\b|запрещаю\b|стоп\b|"
-    r"no\b|nope\b|don['’]?t\b|do\s+not\b|never\b|stop\b|reject\b|deny\b)",
     re.I,
 )
 _CLAUSE_NEGATION_RE = re.compile(
@@ -286,40 +283,11 @@ _CLAUSE_NEGATION_RE = re.compile(
     r"\b(?:do\s+not|don['’]?t|never|without|except)\b)",
     re.I,
 )
-_RESTRICTIVE_QUALIFIER_RE = re.compile(r"\b(?:только|лишь|исключительно|only|solely|just)\b", re.I)
-_FULL_RESUME_RE = re.compile(
-    r"(?:всю\s+работ|вс[её]\s+(?:работ|операц)|полностью|целиком|вс[её]\b|"
-    r"сним[иа]\w*\s+(?:[а-яёa-z0-9_-]+\s+){0,2}(?:остановк|стоп|запрет|hold)|возобнов\w*\s+проект|"
-    r"all\s+(?:work|operations?)|entire\s+project|fully\b|lift\s+(?:the\s+)?(?:\w+\s+)?hold|resume\s+(?:all|project))",
-    re.I,
-)
 _SHORT_AFFIRMATIVE_RE = re.compile(
     r"^(?:да|ок|окей|хорошо|ладно|согласен|согласна|одобряю|подтверждаю|разрешаю|делай|давай|приступай|можно|"
     r"yes|yeah|yep|ok|okay|sure|agreed|approved?|confirmed?|proceed|go\s+ahead)[.!,\s]*$",
     re.I,
 )
-_POSITIVE_ACTION_PATTERNS: Dict[str, re.Pattern] = {
-    "lift_hold": re.compile(
-        r"(?:возобнов(?:и|ите|ить|ляй|ляем|лять)\b|сним[иа]|снять|разблокир|продолж|открыва[йть]|открой|запуска[йть]|запусти|"
-        r"разреша[юе]|разреши|можно\s+(?:искать|готовить|отправлять|запускать|работать|возобнов)|"
-        r"resume|lift|unblock|reopen|restart)",
-        re.I,
-    ),
-    "window_launch": re.compile(
-        r"\b(?:открой|откры(?:ть|вай|ваем)|запусти(?:ть)?|запускай|подними|создай|open|launch|start|create)\b",
-        re.I,
-    ),
-    "window_close": re.compile(
-        r"\b(?:закрой|закры(?:ть|вай|ваем)|убери|заверши(?:ть)?|выключи|close|stop|kill|remove)\b",
-        re.I,
-    ),
-    "general": re.compile(
-        r"(?:одобр|подтвержд|разреш|соглас|покупа|купи|оплат|отправ|подава|подай|депло|выклад|вылож|"
-        r"публик|выпуск|запуст|выполн|делай|отменя|отмени|приступай|возобнов|"
-        r"approve|confirm|allow|buy|pay|spend|send|submit|deploy|publish|release|run|execute|cancel)",
-        re.I,
-    ),
-}
 _OPERATION_STEM_PATTERNS: Dict[str, re.Pattern] = {
     "search": re.compile(r"(?:поиск\w*|искать|ищи\w*|парсинг\w*|\bsearch\b|\bscan\b)", re.I),
     "prepare": re.compile(r"(?:подготов\w*|готовить|готовь\w*|черновик\w*|пакет\w*|\bprepare\b|\bdraft\b)", re.I),
@@ -496,6 +464,7 @@ CREATE TABLE IF NOT EXISTS approvals (
   owner_event_at INTEGER,
   question_verified INTEGER NOT NULL DEFAULT 0,
   matched_source_text TEXT NOT NULL DEFAULT '',
+  decision_json TEXT NOT NULL DEFAULT '',
   utterance_id INTEGER REFERENCES owner_utterances(id) ON DELETE SET NULL,
   verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
     verification_level IN ('verified', 'declared', 'legacy')
@@ -1438,12 +1407,12 @@ def _compute_consent_key(
     - Independent of reference channel (direct session log vs utterance vs retroactive verify vs intermediary)
     - Independent of omitted vs explicit default parameters or agent-mutated params
     - Two genuinely distinct owner sentences/items in one utterance remain distinct & single-use."""
-    if root_origin_db and root_origin_ref:
+    if session_log_event:
+        event_id = f"event:{session_log_event}"
+    elif root_origin_db and root_origin_ref:
         event_id = f"root:{root_origin_db}|{root_origin_ref}"
     elif origin_db and origin_ref:
         event_id = f"origin:{origin_db}|{origin_ref}"
-    elif session_log_event:
-        event_id = f"event:{session_log_event}"
     elif session_log_ref:
         event_id = f"session_log:{session_log_ref}"
     elif utterance_id is not None:
@@ -1699,6 +1668,7 @@ def _verify_session_log(
     turns = _extract_session_log_turns(resolved)
     matched_any_older = False
     matched_missing_ts = False
+    local_center = _session_log_center_db(resolved) == resolve_db_path()
     path_tag = sha256_text(str(resolved))[:16]
     for idx in range(len(turns) - 1, -1, -1):
         line_no, msg_ts, role, msg_text = turns[idx]
@@ -1731,7 +1701,7 @@ def _verify_session_log(
                 "verified": True,
                 "session_log_path": str(resolved),
                 "session_log_ref": f"session_log:{resolved.name}:L{line_no}",
-                "session_log_event": f"log:{path_tag}:L{line_no}",
+                "session_log_event": f"log:{path_tag}:L{line_no}" if local_center else "",
                 "line_no": line_no,
                 "msg_ts": int(msg_ts) if msg_ts is not None else None,
                 "matched_text": msg_text,
@@ -1757,6 +1727,35 @@ def _verify_session_log(
         where=where,
         code=3,
     )
+
+
+def _session_log_center_db(path: Path) -> Optional[Path]:
+    """Only runtime metadata can name the DB that issues authority for this event."""
+    with path.open(encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            try:
+                item = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "session_meta":
+                meta = item.get("payload")
+            elif item.get("type") in ("user", "assistant", "USER_INPUT"):
+                meta = item
+            else:
+                continue
+            cwd = meta.get("cwd") if isinstance(meta, dict) else None
+            if isinstance(cwd, str) and Path(cwd).is_absolute():
+                return (Path(cwd) / ".agent" / "memory.db").resolve()
+            return None
+    return None
+
+
+def _require_session_log_center(sver: Dict[str, Any], *, where: str) -> None:
+    if not sver["session_log_event"]:
+        die("no local issuing center for this transcript; use the original center's approval:N",
+            where=where, code=3)
 
 
 def _split_clauses_polarity(text: str) -> Tuple[List[str], List[str]]:
@@ -1790,211 +1789,336 @@ def _extract_mentioned_operations(text: str) -> Set[str]:
 
 def _last_question(text: str) -> str:
     """Only an intact question, never an arbitrary substring of the assistant's turn."""
-    sentences = re.split(r"(?<=[.!?])\s+|\n+", text.strip())
-    questions = [_normalize_verbatim(s) for s in sentences if s.endswith("?")]
-    return questions[0] if len(questions) == 1 else ""
+    question = _normalize_verbatim(text)
+    return question if question.endswith("?") else ""
 
 
 def _question_matches_assistant_turn(question: str, prev_assistant_text: str) -> bool:
     return bool(question.strip()) and _normalize_verbatim(question) == _last_question(prev_assistant_text)
 
 
-def _names_project(text: str, project: str) -> bool:
-    aliases = {"freelance": r"фриланс[аеу]?", "videomaker_app": r"видеомейкер[аеу]?|videomaker"}
-    name = project.casefold()
-    pattern = re.escape(name)
-    if name in aliases:
-        pattern += "|" + aliases[name]
-    return bool(name and re.search(rf"(?<![\w-])(?:{pattern})(?![\w-])", text, re.I))
+def _release_decision(text: str) -> Dict[str, Any]:
+    """Consume one project and the entire operation list, including any qualifier."""
+    names = {"поиск": "search", "подготовку": "prepare", "отправку": "send"}
+    head, comma, tail = text.partition(", ")
+    if not comma and head.startswith(("снимай ", "снять ")) and " стоп в " in head:
+        label, project = head.split(" ", 1)[1].rsplit(" в ", 1)
+        if " " not in project and label.endswith(" стоп"):
+            return {"kind": "release", "project": project, "hold_reason": label, "operations": ["all"]}
+    verb, _, body = head.partition(" ")
+    if verb not in ("возобнови", "возобновляем", "возобновить", "сними"):
+        return {}
+    if verb == "сними":
+        if not body.startswith("запрет на "):
+            return {}
+        body = body[len("запрет на "):]
+    words = body.removesuffix(" сейчас").split()
+    if not words:
+        return {}
+    project = words.pop()
+    if words and words[-1] in ("в", "во"):
+        words.pop()
+    scope = " ".join(words)
+    full = scope in ("всю работу", "проект", "всё", "все")
+    if comma:
+        if full and tail.startswith("только "):
+            scope, full = tail, False
+        elif tail != "отправку не открывай" or full:
+            return {}
+    fields = scope.removeprefix("только ").split(" и ")
+    if full:
+        ops = ["all"]
+    elif all(word in names for word in fields):
+        ops = sorted({names[word] for word in fields})
+    else:
+        return {}
+    if comma and tail == "отправку не открывай" and "send" in ops:
+        return {}
+    return {"kind": "release", "project": project, "operations": ops}
 
 
-_CHANGE_INTENT = {
-    "reclassify_record": r"перев(?:еди|ести|одим)|переклассифицир|перенес|reclassify|move\b",
-    "supersede_directive": r"замен|взамен|replace|supersede",
-    "invalidate_directive": r"отмен|убер|удал|аннулир|invalidate|remove|cancel",
-    "retract_relation": r"восстанов|верни|отозв|откат|restore|retract",
-    "cancel_order": r"отмен|аннулир|cancel",
-}
-_CHANGE_INTENT["reclassify_directive"] = _CHANGE_INTENT["reclassify_record"]
-_CHANGE_INTENT["cancel_order_items"] = _CHANGE_INTENT["cancel_order"]
-_CHANGE_INTENT["restore_directive"] = _CHANGE_INTENT["retract_relation"]
-_CHANGE_INTENT["retire_policy"] = _CHANGE_INTENT["invalidate_directive"] + r"|замен|сними|снять|retire"
+def _owner_decision(text: str, *, question: bool = False) -> Dict[str, Any]:
+    """Decode a complete decision without seeing the caller's proposed action or fields."""
+    raw = _normalize_verbatim(text)
+    if question:
+        if not raw.endswith("?"):
+            return {}
+        raw = raw[:-1]
+    elif "?" in raw:
+        return {}
+    raw = _strip_terminal_dot(raw).removesuffix("!")
+    if raw.casefold().startswith("да, "):
+        raw = raw[4:]
+    cmd = raw.casefold()
+    if cmd.startswith(("возобнов", "сним")):
+        return _release_decision(cmd)
+    verb, _, body = cmd.partition(" ")
+    if verb in ("открой", "открыть", "закрой", "закрыть"):
+        opening = verb in ("открой", "открыть")
+        if not body.removeprefix("одно ").startswith("окно "):
+            return {}
+        label = body.removeprefix("одно ")[len("окно "):]
+        if not opening:
+            # An exact window title is an object, not a bag of project/model/role words.
+            if label.startswith("«") and label.endswith("»"):
+                title = raw[raw.index("«")+1:-1]
+                parts = title.split(" — ")
+                if len(parts) == 3 and all(parts):
+                    return {"kind": "window_close", "project": parts[0].casefold(),
+                            "model": parts[1], "window_name": title, "role": parts[2]}
+            return {}
+        d = {"kind": "window_launch", "permission_mode": "default", "remote_control": ""}
+        label, remote, name = label.partition(" --remote-control ")
+        if remote:
+            if not re.fullmatch(r"[\w.-]+", name):
+                return {}
+            d["remote_control"] = name
+        label, effort, value = label.partition(" --effort ")
+        if effort:
+            if not re.fullmatch(r"[\w-]+", value):
+                return {}
+            d["effort"] = value
+        if label.endswith(" без удалённого доступа"):
+            label = label.removesuffix(" без удалённого доступа")
+            if remote:
+                return {}
+        label, has_role, role = label.partition(" и ролью ")
+        label, has_model, model = label.partition(" с моделью ")
+        if label.startswith("проверки "):
+            if has_role:
+                return {}
+            label, role, has_role = label[len("проверки "):], "проверяющий", True
+        for field, present, value in (("model", has_model, model), ("role", has_role, role),
+                                      ("project", True, label.removeprefix("проекта "))):
+            if present:
+                if not re.fullmatch(r"[\w.-]+", value):
+                    return {}
+                d[field] = value
+        return d
+
+    # Legacy short commands are accepted only if the entire object and destination parse.
+    if cmd.startswith("повторно "):
+        verb, _, body = body.partition(" ")
+    if verb in ("переведи", "перевести", "замени", "заменить", "восстанови", "восстановить",
+                "отмени", "отменить", "убери"):
+        target = body.removeprefix("правило ").removeprefix("запись ").removeprefix("поручение ")
+        number, _, tail = target.lstrip("#№ ").partition(" ")
+        number = number.rstrip(":,")
+        if not number.isdecimal():
+            return {}
+        ref = {"target_id": int(number)}
+        if verb in ("переведи", "перевести") and tail in ("в поручения", "в оперативные задачи",
+                                                          "в выполненные оперативные задачи"):
+            return dict(ref, kind="reclassify", close_status="done" if "выполненные" in tail else "")
+        if verb in ("замени", "заменить") and tail in ("", "новым правилом", f"новое правило взамен #{number}"):
+            return dict(ref, kind="replace")
+        if verb in ("восстанови", "восстановить") and tail in ("", "замена была ошибочной"):
+            return dict(ref, kind="restore")
+        if verb in ("отмени", "отменить", "убери") and not tail and body.startswith("правило "):
+            return dict(ref, kind="invalidate")
+        if verb in ("отмени", "отменить") and not tail and body.startswith("поручение "):
+            return dict(ref, kind="cancel_order")
+        return {}
+    fields = cmd.split()
+    if (len(fields) == 7 and fields[0] == "остальные" and fields[1].isdecimal()
+            and fields[2:5] == ["вакансии", "из", "поручения"] and fields[6] == "отменяем"
+            and fields[5].lstrip("#№").isdecimal()):
+        return {"kind": "cancel_order_items", "count": int(fields[1]), "target_id": int(fields[5].lstrip("#№"))}
+
+    if verb in ("отправь", "отправляй", "отправить", "одобряю") or cmd.endswith(" одобряю"):
+        target = cmd.removesuffix(" одобряю") if cmd.endswith(" одобряю") else body
+        noun, _, value = target.partition(" ")
+        if noun in ("заказ", "заказы", "заявку", "заявки"):
+            target = value
+        elif not target.startswith(("#", "№")):
+            if verb in ("отправь", "отправить") and re.fullmatch(r"[A-Za-z][\w.-]*", target):
+                return {"kind": "application", "recipient": raw.split()[-1]}
+            return {}
+        ids = [part.lstrip("#№ ") for part in target.replace(", ", " и ").split(" и ")]
+        if all(i.isdecimal() for i in ids):
+            return {"kind": "bid", "order_ids": ids}
+        return {}
+    if verb in ("купи", "покупай", "купить") and len(fields) == 5 and fields[2:4] == ["connects", "за"]:
+        price = fields[4]
+        units = {"$": "USD", "€": "EUR", "£": "GBP", "₽": "RUB", "₪": "ILS"}
+        if fields[1].isdecimal() and price[0] in units and re.fullmatch(r"\d+(?:[.,]\d+)?", price[1:]):
+            return {"kind": "purchase", "bundle": int(fields[1]), "currency": units[price[0]],
+                    "max_amount": float(price[1:].replace(",", "."))}
+    deployment = cmd.removeprefix("разрешаю ").removeprefix("подтверждаю ").split()
+    if deployment and deployment[0] == "деплой" and deployment[-2:-1] in (["на"], ["в"]):
+        prefix = deployment[1:-2]
+        if prefix and prefix[-1] == "только":
+            prefix.pop()
+        if len(prefix) <= 1 and re.fullmatch(r"[\w.-]+", deployment[-1]):
+            return {"kind": "deploy", "project": prefix[0] if prefix else "", "environment": deployment[-1]}
+    return {}
 
 
 def _validate_owner_authorization_semantics(
-    *,
-    action: str,
-    operation: str,
-    params: Dict[str, Any],
-    project: str,
-    question: str,
-    answer: str,
-    full_message: str = "",
-    prev_assistant_text: str = "",
-    require_session_context: bool = False,
-    companion_hold_ops: Optional[Sequence[str]] = None,
-    requested_ops: Optional[Sequence[str]] = None,
-    max_amount: Optional[float] = None,
-    currency: str = "",
-    target_oid: Optional[int] = None,
-    target_title: str = "",
+    *, action: str, operation: str, params: Dict[str, Any], project: str,
+    question: str, answer: str, full_message: str = "", prev_assistant_text: str = "",
+    require_session_context: bool = False, companion_hold_ops: Optional[Sequence[str]] = None,
+    max_amount: Optional[float] = None, currency: str = "", valid_until: Optional[int] = None,
     where: str = "authority",
 ) -> Dict[str, Any]:
-    """Derive scope from the owner's instruction or affirmative reply to one actual question."""
-    def reject(reason: str) -> None:
-        die("authorization failed: " + reason, where=where, code=3)
+    """Bind a proposed operation to a decision derived independently of that proposal."""
+    def require(ok: Any, reason: str) -> None:
+        if not ok:
+            die("authorization failed: " + reason, where=where, code=3)
 
+    verified = _question_matches_assistant_turn(question, prev_assistant_text)
+    if not require_session_context:
+        return {"question_verified": verified, "decision_json": ""}
     ans = _normalize_verbatim(answer)
     full = _normalize_verbatim(full_message) or ans
-    act = action.strip().lower()
-    if not ans or "?" in ans or _INFO_REQUEST_OPENING_RE.search(ans) or _LEADING_REFUSAL_RE.search(ans):
-        reject("a question, request for information or refusal cannot authorize an action")
-    aff, neg = _split_clauses_polarity(ans)
-    positive = " ".join(aff)
-    if not positive:
-        reject("missing affirmative owner instruction")
-    verified = _question_matches_assistant_turn(question, prev_assistant_text)
-    short = bool(_SHORT_AFFIRMATIVE_RE.fullmatch(positive))
-    qualified = bool(re.match(r"^(?:да|yes|ок|ok)\s+(?:только|лишь|only)\b", positive, re.I))
-    relies_on_question = short or qualified
-    if relies_on_question and require_session_context and not verified:
-        reject("the reply requires the preceding question from the same transcript")
-    if relies_on_question and verified:
-        if _CLAUSE_NEGATION_RE.search(question) or _INFO_REQUEST_OPENING_RE.search(question):
-            reject("the question did not request a positive authorization")
-        evidence = question
+    sentences = [_strip_terminal_dot(s) for s in _SENTENCE_SPLIT_RE.split(full)]
+    require(_strip_terminal_dot(ans) in sentences or ans == full, "select one intact owner decision")
+    short = bool(_SHORT_AFFIRMATIVE_RE.fullmatch(ans))
+    qualified = _strip_terminal_dot(ans).casefold().startswith("да, только ")
+    if short or qualified:
+        require(verified, "confirmation needs the actual preceding question")
+    source = question if short or qualified else ans
+    basis = _owner_decision(source, question=short or qualified)
+    if not basis and verified and not short and not qualified:
+        asked = _owner_decision(question, question=True)
+        if asked.get("kind") == "release" and ans.casefold().startswith("возобнов"):
+            reply = _release_decision(_strip_terminal_dot(ans).casefold() + " в " + asked["project"])
+            if reply and reply.get("operations") == asked["operations"]:
+                basis = reply
+    terms = {"project": project, "action": action, "operation": operation, "params": params,
+             "max_amount": max_amount, "currency": currency.strip(), "valid_until": valid_until}
+    # For arbitrary actions the complete proposal must be visible in the confirmed question.
+    if short and question.startswith("Подтвердить действие "):
+        explicit = {k: v for k, v in terms.items() if v is not None and v != ""}
+        canonical = json.dumps(explicit, ensure_ascii=False, sort_keys=True, separators=(", ", ": "))
+        require(question == f"Подтвердить действие {canonical}?", "confirmed terms differ from request")
+        require(operation and operation != "all" and params, "missing operation or target")
+        require(not ({"condition", "conditions", "not_before"} & params.keys()), "unresolved condition")
+        require(operation != "spend" or (max_amount and max_amount > 0 and currency), "missing spend limit")
+        require(operation != "deploy" or params.get("environment"), "missing deployment environment")
+        require(operation != "send" or any(params.get(k) for k in ("order_id", "recipient", "target_id")),
+                "missing dispatch target")
+        basis = {"kind": "confirmed_terms"}
+    require(basis, "no complete, unconditional owner decision for this action")
+    kind = basis["kind"]
+    if qualified:
+        limitation = _strip_terminal_dot(ans).casefold()[len("да, только "):]
+        if kind == "release":
+            narrow = _release_decision("возобнови " + limitation + " в " + basis["project"])
+            require(narrow and "all" not in narrow["operations"] and ("all" in basis["operations"]
+                    or set(narrow["operations"]) <= set(basis["operations"])), "reply exceeds the question")
+            basis = narrow
+        elif kind == "bid":
+            order = limitation.removeprefix("на один заказ ")
+            require(order in basis["order_ids"], "reply names a different order")
+            basis["order_ids"] = [order]
+        else:
+            require(False, "unresolved qualification")
+    if len(sentences) > 1:
+        # A separate command may be extracted only alongside other complete decisions
+        # or a restriction actually recorded for this operation in the same transaction.
+        for sentence in sentences:
+            if sentence == _strip_terminal_dot(ans) or _owner_decision(sentence):
+                continue
+            require(operation in (companion_hold_ops or ()) or "all" in (companion_hold_ops or ()),
+                    "unresolved context outside the selected decision")
+
+    act, op = action.strip(), operation.strip()
+    require(max_amount is None or op == "spend", "spending requires a separate monetary decision")
+    if basis.get("project"):
+        require(basis["project"] == project.casefold(), "different project")
+    if "project" in params:
+        require(params["project"] == project.casefold(), "project differs in parameters")
+    if kind == "release":
+        require(act in ("lift_hold", "resume_project") and not op, "expected a hold release")
+        ops = params.get("operations")
+        require(isinstance(ops, list) and ops, "explicit release operations required")
+        _validate_operations(",".join(ops), where=where)
+        require("all" in basis["operations"] or set(ops) <= set(basis["operations"]), "release exceeds scope")
+        require(params.keys() <= {"hold_id", "operations", "project"}, "unexpected release terms")
+    elif kind in ("replace", "restore", "invalidate", "reclassify", "cancel_order", "cancel_order_items"):
+        actions = {"replace": ("supersede_directive", "retire_policy"),
+                   "restore": ("retract_relation", "restore_directive"),
+                   "invalidate": ("invalidate_directive", "retire_policy"),
+                   "reclassify": ("reclassify_record", "reclassify_directive")}
+        require(act in actions.get(kind, (kind,)) and not op, "different record operation")
+        require(project.casefold() == target_repo_root().name.casefold(), "record belongs to another project")
+        require(params in ({"target_id": basis["target_id"]}, {"target_ids": [basis["target_id"]]}),
+                "different record target")
+    elif kind in ("window_launch", "window_close"):
+        require(act == kind and op in ("", kind), "different window operation")
+        require(params.get("window_op") == ("open" if kind == "window_launch" else "close"), "different window action")
+        for field in ("model", "role", "effort", "window_name", "permission_mode", "remote_control"):
+            if field in basis and not (field == "role" and kind == "window_close" and field not in params):
+                actual = params.get(field, "")
+                if field == "role" and not actual and not params.get("model"):
+                    continue
+                require(actual == basis[field], f"window {field} differs from decision")
+        if params.get("project_path"):
+            require(Path(params["project_path"]).name.casefold() == project.casefold(), "different project directory")
+        if kind == "window_close":
+            require(params.keys() <= {"project", "project_path", "role", "model", "window_op", "window_name"},
+                    "additional unapproved close target")
+        else:
+            require(params.keys() <= {"project", "project_path", "role", "model", "window_op", "effort",
+                                      "permission_mode", "remote_control", "cli"}, "unknown window parameters")
+    elif kind == "bid":
+        require(op == "send" and act in ("send_bid", "send_proposal"), "different dispatch operation")
+        require(project.casefold() == "freelance", "different bidding project")
+        if not params and len(basis["order_ids"]) == 1:
+            params["order_id"] = int(basis["order_ids"][0])
+        require(set(params) == {"order_id"} and str(params["order_id"]) in basis["order_ids"],
+                "order id or recipient not approved")
+    elif kind == "application":
+        require(op == "send" and act == "send_job_application" and project == "my-job-search-state",
+                "different application operation")
+        params.setdefault("recipient", basis["recipient"])
+        require(params == {"recipient": basis["recipient"]}, "different recipient")
+    elif kind == "deploy":
+        require(op == "deploy", "different deployment operation")
+        if not basis["project"]:
+            # A deployment environment alone verifies the source, never a project selection.
+            return {"question_verified": verified, "decision_json": ""}
+        require(act == "deploy", "different deployment action")
+        if not params:
+            params["environment"] = basis["environment"]
+        require(params == {"environment": basis["environment"]}, "different deployment target")
+    elif kind == "purchase":
+        require(op == "spend" and act in ("buy_connects", "buy_upwork_connects"), "different purchase operation")
+        require(project.casefold() in ("freelance", target_repo_root().name.casefold()), "different purchase project")
+        require(params == {"bundle": basis["bundle"]} and currency.strip().upper() == basis["currency"]
+                and max_amount and 0 < max_amount <= basis["max_amount"], "different bundle, limit or currency")
     else:
-        evidence = positive
-    # A more specific answer overrides the question. An unrelated question adds no authority.
-    scope = positive if qualified else evidence
-    _all_aff, full_neg = _split_clauses_polarity(full)
-    denied = set().union(*(_extract_mentioned_operations(c) for c in full_neg))
-    allowed_holds = set(companion_hold_ops or ())
-    op = operation.strip().lower()
-    if require_session_context and max_amount is not None and op != "spend":
-        reject("a monetary limit requires an explicit spending decision")
-    if _strip_terminal_dot(ans) != _strip_terminal_dot(full) and _strip_terminal_dot(ans) not in {
-        _strip_terminal_dot(s) for s in _SENTENCE_SPLIT_RE.split(full)
-    }:
-        reject("select an intact owner decision, not a quotation inside another sentence")
-    command = re.sub(r"^(?:(?:да|ок|хорошо|пожалуйста|давай|yes|please)\s+)+", "", evidence, flags=re.I)
-    if act in ("lift_hold", "resume_project", "window_launch", "window_close") or act in _CHANGE_INTENT:
-        if re.search(r"\b(?:если|после|сначала|завтра|когда|if|after|once|tomorrow)\b", evidence, re.I):
-            reject("conditional instructions do not authorize an immediate change")
-    if act in ("lift_hold", "resume_project"):
-        if not _POSITIVE_ACTION_PATTERNS["lift_hold"].match(command):
-            reject("missing a positive decision to resume work")
-        raw_ops = params.get("operations")
-        if not isinstance(raw_ops, list) or not raw_ops:
-            die("lift_hold requires explicit params.operations", where=where, code=2)
-        ops = set(_validate_operations(",".join(raw_ops), allow_multiple=True, where=where))
-        ops.update(requested_ops or ())
-        bound = str(params.get("project") or project).strip()
-        hold_id = params.get("hold_id")
-        if bound.casefold() != project.casefold() or (target_title and bound.casefold() != target_title.casefold()):
-            reject("different project in hold, approval or parameters")
-        if hold_id is not None and target_oid is not None and hold_id != target_oid:
-            reject("approval names a different hold")
-        hold_named = hold_id is not None and re.search(
-            rf"(?:hold|остановк\w*|стоп)\s*[:#№]?\s*{re.escape(str(hold_id))}\b", evidence, re.I)
-        if not _names_project(evidence, bound) and not hold_named:
-            reject("missing target project or hold")
-        if any(re.search(r"ничего\s+не|всю\s+работ|полностью|\ball\b", c, re.I) for c in full_neg):
-            reject("the message retains a project-wide stop")
-        if ops & denied or ("all" in ops and full_neg):
-            reject("the message explicitly retains restrictions on requested operations")
-        # A separate comment (e.g. checking a balance) cannot extend the release.
-        clauses = [c for c in aff if not _SHORT_AFFIRMATIVE_RE.fullmatch(c)]
-        if clauses:
-            scope = clauses[0]
-            for clause in clauses[1:]:
-                if re.fullmatch(r"(?:и\s+)?(?:поиск|подготовку|отправку|search|prepare|send)(?:\s+и\s+(?:поиск|подготовку|отправку))?", clause, re.I):
-                    scope += " " + clause
-        if re.search(r"\b(?:позже|потом|later)\b", scope, re.I):
-            reject("a deferred release does not authorize an immediate change")
-        mentioned = _extract_mentioned_operations(scope)
-        if not re.search(r"(?:трат|оплат|покуп|купи|spend|pay|buy)", scope, re.I):
-            mentioned.discard("spend")
-        # A reference to a particular operation always limits a general release formula.
-        unrestricted = bool(_FULL_RESUME_RE.search(scope)) and not mentioned and not _RESTRICTIVE_QUALIFIER_RE.search(scope)
-        if not unrestricted and not ops.issubset(mentioned):
-            reject("requested operations exceed the owner's affirmative scope")
-    elif act in _CHANGE_INTENT:
-        if not re.search(_CHANGE_INTENT[act], evidence, re.I) or _PROTEST_CHANGE_RE.search(ans):
-            reject("owner did not authorize this kind of directive change")
-        targets = list(params.get("target_ids") or [])
-        if params.get("target_id") is not None:
-            targets.append(params["target_id"])
-        if not targets or (target_oid is not None and target_oid not in targets):
-            reject("missing or different target directive")
-        for tid in targets:
-            if not isinstance(tid, int) or not _text_references_target([evidence], tid, target_title):
-                reject("owner did not name the requested target")
-    elif act in ("window_launch", "window_close"):
-        if op and op != act:
-            reject("window operation does not match action")
-        window_command = re.sub(r"^(?:разрешаю|можно|прошу|please)\s+", "", command, flags=re.I)
-        if not _POSITIVE_ACTION_PATTERNS[act].match(window_command) or not re.search(
-            r"\b(?:окн|окош|сесси|агент|терминал|window|session|agent|terminal)", evidence, re.I
-        ):
-            reject("the requested window action is absent from the owner's decision")
-        if not _names_project(evidence, project) or str(params.get("project", project)).casefold() != project.casefold():
-            reject("the window belongs to a different project")
-        if act in denied or any(re.search(r"окн|сесси|window|session", c, re.I) for c in full_neg):
-            reject("the owner explicitly prohibited this window operation")
-        for field, label in (("model", r"модел(?:ь|ью|и)|model"), ("role", r"рол(?:ь|ью|и)|role")):
-            named = re.search(rf"\b(?:{label})\b[\s:=«\"“]+([\w.-]+)", ans if not relies_on_question else evidence, re.I)
-            if named and named[1].rstrip(".").casefold() != str(params.get(field, "")).casefold():
-                reject(f"window {field} differs from the owner's instruction")
-        if params.get("remote_control") and not re.search(r"(?:--remote-control|/rc\b|удал[её]нн\w*\s+(?:режим|доступ|управлен)|с\s+телефона)", scope, re.I):
-            reject("remote control was not authorized")
-        if params.get("permission_mode", "default") != "default" and not re.search(
-            r"--dangerously-skip-permissions|без\s+(?:запрос\w*\s+)?подтвержден", scope, re.I
-        ):
-            reject("skipping confirmations was not authorized")
-    else:
-        if require_session_context:
-            if not op or op == "all" or not _POSITIVE_ACTION_PATTERNS["general"].search(evidence):
-                reject("missing explicit authorization for the requested operation")
-            if op == "send" and re.search(r"\b(?:одобряю|разрешаю|подтверждаю|approve)\b", evidence, re.I) and re.search(r"\b(?:заказ|заявк|отклик|bid|order)", evidence, re.I):
-                pass
-            elif op not in _extract_mentioned_operations(evidence):
-                reject("the authorized operation does not match the request")
-        if require_session_context and op == "spend":
-            # A quantity (100 Connects) is not a price. Never infer a spending limit from it.
-            terms = question if short else ans
-            prices = re.findall(r"([€$£])\s*(\d+(?:[.,]\d+)?)|(\d+(?:[.,]\d+)?)\s*(USD|EUR|GBP|ILS|доллар\w*|евро|руб\w*|[€$£₽₪])", terms, re.I)
-            if not isinstance(max_amount, (float, int)) or len(prices) != 1:
-                reject("a spend approval requires one explicit price and currency")
-            prefix, amount, number, suffix = prices[0]
-            unit = (prefix or suffix).upper()
-            code = {"$":"USD", "€":"EUR", "£":"GBP", "₽":"RUB", "₪":"ILS", "ЕВРО":"EUR"}.get(unit, unit)
-            if unit.startswith("ДОЛЛАР"):
-                code = "USD"
-            if unit.startswith("РУБ"):
-                code = "RUB"
-            if code != currency.strip().upper() or not 0 <= max_amount <= float((amount or number).replace(",", ".")):
-                reject("amount or currency exceeds the owner's scope")
-            bundle = re.search(r"(\d+)\s*(?:Connects|коннект)", terms, re.I)
-            if bundle and str(params.get("bundle", "")) != bundle[1]:
-                reject("bundle size differs from the owner's instruction")
-        if op in denied and op not in allowed_holds and "all" not in allowed_holds:
-            reject("the full message retains a restriction for this operation")
-        if params.get("order_id") is not None:
-            item = re.escape(str(params["order_id"]))
-            if not re.search(rf"(?<!\w){item}(?!\w)", scope, re.I):
-                reject("the decision names a different order")
-    return {"question_verified": verified}
+        require(kind == "confirmed_terms", "unsupported action")
+
+    return {"question_verified": verified, "decision_json": json.dumps(
+        dict(terms, basis=basis), ensure_ascii=False, sort_keys=True, allow_nan=False)}
+
+
+def _stored_decision(conn: sqlite3.Connection, aid: int, where: str) -> Dict[str, Any]:
+    """Source verification alone (including a pre-v5 approval) never authorizes use."""
+    if "decision_json" not in _table_columns(conn, "approvals"):
+        die("approval center needs migration and decision verification", where=where, code=3)
+    row = conn.execute(
+        "SELECT decision_json, project, action, operation, params_json, max_amount, currency, valid_until "
+        "FROM approvals WHERE id=?", (aid,),
+    ).fetchone()
+    if not row or not row[0]:
+        die("missing independent owner decision; verify the original event", where=where, code=3)
+    decision = json.loads(row[0])
+    if not decision.get("basis") or any(decision.get(k) != value for k, value in zip(
+        ("project", "action", "operation", "params", "max_amount", "currency", "valid_until"),
+        (*row[1:4], json.loads(row[4]), *row[5:]),
+    )):
+        die("approval no longer matches the confirmed decision", where=where, code=3)
+    return decision
 
 
 def _detect_unextracted_mixed_restriction(
     full_verbatim: str, validated_parts: Sequence[Dict[str, Any]]
 ) -> List[str]:
     """Detect restriction/prohibition clauses in a mixed owner message that were NOT
-    captured in any temporary_hold part when a one_off_approval part is being created (Defect 4)."""
-    has_approval = any(p.get("category") == "one_off_approval" for p in validated_parts)
-    if not has_approval:
-        return []
+    captured in any temporary_hold part, whether or not the input grants permission."""
     hold_ops: Set[str] = set()
     hold_verbatims: Set[str] = set()
     for p in validated_parts:
@@ -2007,7 +2131,7 @@ def _detect_unextracted_mixed_restriction(
     uncovered: List[str] = []
     for nc in neg_clauses:
         nc_low = _normalize_verbatim(nc).casefold()
-        if any(nc_low in hv or hv in nc_low for hv in hold_verbatims if hv):
+        if any(nc_low in hv for hv in hold_verbatims if hv) and _extract_mentioned_operations(nc) <= hold_ops:
             continue
         ops = _extract_mentioned_operations(nc)
         if ops and not ops.issubset(hold_ops):
@@ -2069,30 +2193,16 @@ def _parse_tracked_items(
                     where=where,
                     code=3,
                 )
-            if closure_type:
-                if closure_type not in VALID_OBSOLETE_CLOSURE_TYPES:
-                    die(
-                        f"invalid closure_type '{closure_type}' for item '{item_id}'; allowed: "
-                        f"{', '.join(VALID_OBSOLETE_CLOSURE_TYPES)}",
-                        where=where,
-                        code=2,
-                    )
-                if not evidence and not _OBJECTIVE_CLOSURE_EVIDENCE_RE.search(item_reason):
-                    die(
-                        f"obsolete item '{item_id}' with closure_type='{closure_type}' requires verifiable "
-                        "'evidence' (URL, status quote, platform notice) or explicit external closure fact",
-                        where=where,
-                        code=3,
-                    )
-            else:
-                if not _OBJECTIVE_CLOSURE_EVIDENCE_RE.search(combined):
-                    die(
-                        f"obsolete item '{item_id}' lacks verifiable objective external closure basis "
-                        f"('{item_reason}'); provide 'closure_type' ({', '.join(VALID_OBSOLETE_CLOSURE_TYPES)}) "
-                        "with 'evidence', or state the verified external closure fact (e.g. closed by employer)",
-                        where=where,
-                        code=3,
-                    )
+            if closure_type and closure_type not in VALID_OBSOLETE_CLOSURE_TYPES:
+                die("invalid closure_type", where=where, code=2)
+            statuses = _CLOSURE_STATUSES[closure_type or "closed_by_external"]
+            reason = _strip_terminal_dot(item_reason).casefold().removesuffix(" на linkedin")
+            quote = _strip_terminal_dot(evidence).casefold().removeprefix("linkedin: ")
+            quote = re.sub(r" \(\d{4}-\d{2}-\d{2}\)$", "", quote)
+            if reason not in statuses or (evidence and quote not in statuses):
+                die("closure reason and supplied status must both confirm the same outcome", where=where, code=3)
+            if not evidence and reason in ("вакансия закрыта", "closed", "дубликат", "duplicate", "dup"):
+                die("an external status or explicit employer closure is required", where=where, code=3)
         item_rec: Dict[str, str] = {"id": item_id, "reason": item_reason}
         if closure_type:
             item_rec["closure_type"] = closure_type
@@ -2123,23 +2233,6 @@ def _validate_tracked_item_sets(
                     where=where,
                     code=2,
                 )
-
-
-def _text_references_target(texts: Sequence[str], target_id: int, target_title: str = "") -> bool:
-    """Verify that authorization/superseding text explicitly targets target_id or its title."""
-    combined = "\n".join(str(t or "") for t in texts if t)
-    if not combined.strip():
-        return False
-    id_pat = re.compile(
-        rf"(?:(?:#|№)\s*{target_id}\b|\b(?:запис[ьией]?|правил[аоу]?|поручени[еяю]|пункт[ау]?|record|policy|rule|order)\s*(?:№|#)?\s*{target_id}\b)",
-        re.I,
-    )
-    if id_pat.search(combined):
-        return True
-    norm_title = _normalize_verbatim(target_title).casefold()
-    if len(norm_title) >= 8 and norm_title in _normalize_verbatim(combined).casefold():
-        return True
-    return False
 
 
 def _object_live_and_timestamp(
@@ -2390,11 +2483,12 @@ def _verify_record_in_conn(
         oref_expr = "origin_ref" if "origin_ref" in cols else "''"
         qv_expr = "question_verified" if "question_verified" in cols else "0"
         mst_expr = "matched_source_text" if "matched_source_text" in cols else "''"
+        sle_expr = "session_log_event" if "session_log_event" in cols else "''"
         rr_expr = "reconciliation_required" if "reconciliation_required" in cols else "0"
         row = oconn.execute(
             f"SELECT project, action, {op_expr}, params_json, question_text, owner_answer_verbatim, "
             f"max_amount, currency, valid_until, status, created_at, verification_level, "
-            f"{ev_expr}, {rdb_expr}, {rref_expr}, {odb_expr}, {oref_expr}, {qv_expr}, {mst_expr}, {rr_expr} "
+            f"{ev_expr}, {rdb_expr}, {rref_expr}, {odb_expr}, {oref_expr}, {qv_expr}, {mst_expr}, {sle_expr}, {rr_expr}, consent_key "
             "FROM approvals WHERE id = ?",
             (num_id,),
         ).fetchone()
@@ -2403,8 +2497,9 @@ def _verify_record_in_conn(
         (
             a_proj, a_act, a_op, a_params_json, a_q, a_ans,
             a_max, a_cur, a_until, a_status, a_created, a_vlevel,
-            a_event_at, a_rdb, a_rref, a_odb, a_oref, a_qv, a_mst, a_rec_req,
+            a_event_at, a_rdb, a_rref, a_odb, a_oref, a_qv, a_mst, a_sle, a_rec_req, a_key,
         ) = row
+        decision = _stored_decision(oconn, num_id, where) if a_vlevel == "verified" else None
         eff_status = (
             "expired"
             if (str(a_status) == "available" and a_until is not None and int(a_until) <= now)
@@ -2450,6 +2545,8 @@ def _verify_record_in_conn(
             "origin_id": None,
             "origin_ref": canonical_ref,
             "origin_type": "approval",
+            "origin_decision": decision,
+            "origin_consent_key": a_key,
             "origin_actor": "owner",
             "origin_status": eff_status,
             "origin_ts": origin_ts,
@@ -2466,6 +2563,7 @@ def _verify_record_in_conn(
             "origin_answer": str(a_ans or ""),
             "origin_question_verified": bool(a_qv),
             "origin_matched_source_text": str(a_mst or ""),
+            "origin_session_log_event": str(a_sle or ""),
             "upstream_origin_db": str(a_odb or ""),
             "upstream_origin_ref": str(a_oref or ""),
             "root_origin_db": str(a_rdb or ""),
@@ -2779,7 +2877,8 @@ def _verify_origin_approval_chain(
                 where=where,
                 code=3,
             )
-        for fld in ("origin_action", "origin_operation", "origin_project", "origin_params", "origin_max_amount", "origin_currency"):
+        for fld in ("origin_action", "origin_operation", "origin_project", "origin_params", "origin_max_amount",
+                    "origin_currency", "origin_session_log_event", "origin_consent_key"):
             if nxt.get(fld) != first.get(fld):
                 die(
                     f"authority violation: forwarded approval chain mismatch on {fld} between {first['origin_db']} and {up_db}",
@@ -3236,6 +3335,7 @@ def _active_approvals(
     ec_by_expr = "execution_claimed_by" if "execution_claimed_by" in cols else "''"
     rr_expr = "reconciliation_required" if "reconciliation_required" in cols else "0"
     rn_expr = "reconciliation_note" if "reconciliation_note" in cols else "''"
+    bound_expr = "decision_json != ''" if "decision_json" in cols else "0"
     rows = conn.execute(
         f"""
         SELECT id, source_object_id, project, action, {op_expr}, params_json, question_text,
@@ -3243,7 +3343,7 @@ def _active_approvals(
                verification_level, verified_at, max_amount, currency, valid_until,
                status, reserved_by, reserved_at, resolved_at, resolution_note, created_at,
                {ck_expr}, {sl_expr}, {ec_at_expr}, {ec_by_expr},
-               {rdb_expr}, {rref_expr}, {sle_expr}, {ev_expr}, {qv_expr}, {rr_expr}, {rn_expr}
+               {rdb_expr}, {rref_expr}, {sle_expr}, {ev_expr}, {qv_expr}, {rr_expr}, {rn_expr}, {bound_expr}
         FROM approvals
         ORDER BY created_at DESC, id DESC
         """
@@ -3297,6 +3397,7 @@ def _active_approvals(
                 "execution_claimed_by": str(r[27] or ""),
                 "reconciliation_required": rec_req,
                 "reconciliation_note": str(r[34] or ""),
+                "decision_bound": bool(r[35]),
             }
         )
     return out
@@ -4329,6 +4430,8 @@ def render_startup_slice(conn: sqlite3.Connection, db_size: int = 0) -> str:
                 extra = " [RESULT UNKNOWN: verify before retry]"
             elif a["status"] == "reserved":
                 extra = f" [reserved by {a['reserved_by']}]"
+            elif not a["decision_bound"]:
+                extra = " [NO EXECUTABLE DECISION]"
             amt = f" (max {a['max_amount']} {a['currency']}".rstrip() + ")" if a["max_amount"] is not None else ""
             app_rows.append(
                 f"- approval:{a['approval_id']} [{a['status']}] {_clip(a['action'], 90)}{amt}{extra}"
@@ -7625,7 +7728,7 @@ def _verify_owner_change_auth(
                 matched_target = True
             elif isinstance(params.get("target_ids"), list) and int(target_oid) in params["target_ids"]:
                 matched_target = True
-            elif intent == "lift_hold" and target_title:
+            elif intent == "lift_hold" and target_title and "hold_id" not in params:
                 proj_param = str(params.get("project") or a_proj or "").strip().lower()
                 if proj_param and proj_param == target_title.strip().lower():
                     matched_target = True
@@ -7660,29 +7763,20 @@ def _verify_owner_change_auth(
                         where=where,
                         code=3,
                     )
-        # Re-verify full message & semantic scope (defense in depth against mis-scoped approvals!)
-        full_src_text = str(a_mst or "")
-        if not full_src_text and a_utt_id is not None and _has_table(conn, "owner_utterances"):
-            ur = conn.execute("SELECT full_verbatim FROM owner_utterances WHERE id=?", (int(a_utt_id),)).fetchone()
-            if ur and ur[0]:
-                full_src_text = str(ur[0])
-        _validate_owner_authorization_semantics(
-            action=str(a_act),
-            operation=str(a_op or ""),
-            params=params,
-            project=str(a_proj or target_title or ""),
-            question=str(a_q or ""),
-            answer=str(a_ans or ""),
-            full_message=full_src_text or str(a_ans or ""),
-            prev_assistant_text=str(a_q or "") if bool(a_qv) else "",
-            require_session_context=False,
-            requested_ops=requested_ops,
-            target_oid=target_oid,
-            target_title=target_title,
-            where=where,
-        )
+        decision = _stored_decision(conn, int(approval_id), where)
+        if intent != "lift_hold" and str(a_proj).casefold() != target_repo_root().name.casefold():
+            die("different project from approved record", where=where, code=3)
+        if intent == "lift_hold":
+            if str(a_proj).casefold() != target_title.casefold():
+                die("different project from approved release", where=where, code=3)
+            reason = decision["basis"].get("hold_reason")
+            if reason:
+                actual = conn.execute("SELECT reason FROM holds WHERE id=?", (target_oid,)).fetchone()
+                if not actual or reason != actual[0].casefold():
+                    die("different hold from approved release", where=where, code=3)
         return {
             "mode": "approval",
+            "basis": decision["basis"],
             "approval_id": int(approval_id),
             "approval_status": str(a_status),
             "approval_token": str(a_tok or ""),
@@ -8528,13 +8622,13 @@ def cmd_verify_session_log(args: argparse.Namespace) -> None:
             aid = int(raw_id.split(":", 1)[1])
             row = conn.execute(
                 "SELECT project, action, operation, params_json, question_text, owner_answer_verbatim, "
-                "source_ref, origin_db, origin_ref, root_origin_db, root_origin_ref, utterance_id, max_amount, currency "
+                "source_ref, origin_db, origin_ref, root_origin_db, root_origin_ref, utterance_id, max_amount, currency, valid_until, session_log_event "
                 "FROM approvals WHERE id = ?",
                 (aid,),
             ).fetchone()
             if not row:
                 die(f"approval {aid} not found", where="verify-session-log", code=2)
-            a_proj, a_act, a_op, a_pjson, a_q, a_ans, a_sref, a_odb, a_oref, a_rdb, a_rref, a_uid, a_max, a_cur = row
+            a_proj, a_act, a_op, a_pjson, a_q, a_ans, a_sref, a_odb, a_oref, a_rdb, a_rref, a_uid, a_max, a_cur, a_until, old_event = row
             if a_odb or a_oref or a_rdb or a_rref:
                 die("a forwarded approval must be verified at its center", where="verify-session-log", code=3)
             sver = _verify_session_log(
@@ -8544,6 +8638,9 @@ def cmd_verify_session_log(args: argparse.Namespace) -> None:
                 allow_sentence_split=(a_uid is not None),
                 where="verify-session-log",
             )
+            _require_session_log_center(sver, where="verify-session-log")
+            if old_event and old_event != sver["session_log_event"]:
+                die("cannot replace the original consent event", where="verify-session-log", code=3)
             params_norm = _normalize_approval_params(str(a_act), json.loads(a_pjson or "{}"))
             sem = _validate_owner_authorization_semantics(
                 action=str(a_act),
@@ -8555,7 +8652,7 @@ def cmd_verify_session_log(args: argparse.Namespace) -> None:
                 full_message=sver["matched_text"],
                 prev_assistant_text=sver["prev_assistant_text"],
                 require_session_context=True,
-                max_amount=a_max, currency=a_cur or "",
+                max_amount=a_max, currency=a_cur or "", valid_until=a_until,
                 where="verify-session-log",
             )
             new_ck = _compute_consent_key(
@@ -8591,7 +8688,7 @@ def cmd_verify_session_log(args: argparse.Namespace) -> None:
                 UPDATE approvals
                 SET verification_level='verified', verified_at=?, session_log_ref=?,
                     session_log_event=?, owner_event_at=?, question_verified=?,
-                    matched_source_text=?, consent_key=?, params_json=?, updated_at=?
+                    matched_source_text=?, decision_json=?, consent_key=?, params_json=?, updated_at=?
                 WHERE id=?
                 """,
                 (
@@ -8601,6 +8698,7 @@ def cmd_verify_session_log(args: argparse.Namespace) -> None:
                     sver["msg_ts"],
                     1 if sem["question_verified"] else 0,
                     sver["matched_text"],
+                    sem["decision_json"],
                     new_ck,
                     json.dumps(params_norm, ensure_ascii=False, sort_keys=True),
                     ts,
@@ -8640,10 +8738,12 @@ def cmd_verify_session_log(args: argparse.Namespace) -> None:
 
         if raw_id.lower().startswith("utterance:"):
             uid = int(raw_id.split(":", 1)[1])
-            row = conn.execute("SELECT full_verbatim FROM owner_utterances WHERE id = ?", (uid,)).fetchone()
+            row = conn.execute("SELECT full_verbatim, session_log_event FROM owner_utterances WHERE id = ?", (uid,)).fetchone()
             if not row:
                 die(f"utterance {uid} not found", where="verify-session-log", code=2)
             sver = _verify_session_log(log_path, str(row[0] or ""), where="verify-session-log")
+            if row[1] and row[1] != sver["session_log_event"]:
+                die("cannot replace the original owner event", where="verify-session-log", code=3)
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "UPDATE owner_utterances SET verification_level='verified', verified_at=?, session_log_ref=?, "
@@ -8718,7 +8818,9 @@ def cmd_verify_origin(args: argparse.Namespace) -> None:
         if raw_id.lower().startswith("approval:"):
             aid = int(raw_id.split(":", 1)[1])
             row = conn.execute(
-                "SELECT origin_db, origin_id, origin_ref, owner_answer_verbatim, question_text FROM approvals WHERE id = ?",
+                "SELECT origin_db, origin_id, origin_ref, owner_answer_verbatim, question_text, "
+                "project, action, operation, params_json, max_amount, currency, valid_until "
+                "FROM approvals WHERE id = ?",
                 (aid,),
             ).fetchone()
             if not row:
@@ -8731,11 +8833,22 @@ def cmd_verify_origin(args: argparse.Namespace) -> None:
                 expected_question=str(row[4] or ""),
                 where="verify-origin",
             )
-            conn.execute(
-                "UPDATE approvals SET verification_level='verified', verified_at=?, "
-                "root_origin_db=?, root_origin_ref=?, owner_event_at=?, updated_at=? WHERE id=?",
-                (ts, rdb, rref, ver.get("origin_event_at"), ts, aid),
-            )
+            decision = ver["origin_decision"]
+            fields = ("project", "action", "operation", "params", "max_amount", "currency", "valid_until")
+            proposed = (*row[5:8], json.loads(row[8]), *row[9:])
+            if any(decision[k] != value for k, value in zip(fields, proposed)):
+                die("declared terms differ from the issuing center", where="verify-origin", code=3)
+            try:
+                conn.execute(
+                    "UPDATE approvals SET verification_level='verified', verified_at=?, "
+                    "root_origin_db=?, root_origin_ref=?, owner_event_at=?, session_log_event=?, "
+                    "question_verified=?, matched_source_text=?, decision_json=?, consent_key=?, updated_at=? WHERE id=?",
+                    (ts, rdb, rref, ver["origin_event_at"], ver["origin_session_log_event"],
+                     ver["origin_question_verified"], ver["origin_matched_source_text"],
+                     json.dumps(decision, ensure_ascii=False, sort_keys=True), ver["origin_consent_key"], ts, aid),
+                )
+            except sqlite3.IntegrityError:
+                die("duplicate original consent", where="verify-origin", code=3)
             json.dump({"ok": True, "target": f"approval:{aid}", "root_origin_db": rdb, "root_origin_ref": rref, **ver}, sys.stdout, ensure_ascii=False)
             sys.stdout.write("\n")
             return
@@ -9029,6 +9142,8 @@ def cmd_reclassify_record(args: argparse.Namespace) -> None:
         where="reclassify-record",
     )
 
+    if (args.close_status or "") != auth_info.get("basis", {}).get("close_status", ""):
+        die("reclassification must preserve the approved task status", where="reclassify-record", code=3)
     if args.dry_run:
         json.dump(
             {
@@ -9554,6 +9669,9 @@ def cmd_order_status(args: argparse.Namespace) -> None:
                 where="order-status",
             )
 
+    if canc_auth and canc_auth["basis"].get("kind") == "cancel_order_items":
+        if new_canc - cur.get("items_cancelled", 0) != canc_auth["basis"]["count"]:
+            die("cancellation count differs from owner decision", where="order-status", code=3)
     new_exec = args.executor.strip() if args.executor is not None else cur["executor"]
     ts = now_utc()
 
@@ -9823,6 +9941,9 @@ def cmd_close_order(args: argparse.Namespace) -> None:
             where="close-order",
         )
 
+    if canc_auth and canc_auth["basis"].get("kind") == "cancel_order_items":
+        if final_canc - cur.get("items_cancelled", 0) != canc_auth["basis"]["count"]:
+            die("cancellation count differs from owner decision", where="close-order", code=3)
     obs_reason = (getattr(args, "obsolete_reason", None) or "").strip() or cur.get("obsolete_reason", "")
     if not obs_reason and final_obs_items:
         obs_reason = "; ".join(f"{x['id']}: {x['reason']}" for x in final_obs_items)
@@ -10834,6 +10955,7 @@ def cmd_create_approval(args: argparse.Namespace) -> None:
         owner_event_at = ver.get("origin_event_at")
         question_verified = bool(ver.get("origin_question_verified"))
         matched_source_text = ver.get("origin_matched_source_text") or answer
+        session_log_event = str(ver.get("origin_session_log_event") or "")
     elif verify_session_log_path:
         sver = _verify_session_log(
             verify_session_log_path,
@@ -10842,6 +10964,7 @@ def cmd_create_approval(args: argparse.Namespace) -> None:
             allow_sentence_split=(utterance_id is not None),
             where="create-approval",
         )
+        _require_session_log_center(sver, where="create-approval")
         verification_level = "verified"
         verified_at = ts
         session_log_ref = sver["session_log_ref"]
@@ -10852,24 +10975,22 @@ def cmd_create_approval(args: argparse.Namespace) -> None:
         if not source_ref:
             source_ref = session_log_ref
 
-    # Semantic & scope validation (Defects 1 & 5)
-    sem = _validate_owner_authorization_semantics(
-        action=action,
-        operation=operation,
-        params=params_obj,
-        project=project,
-        question=question,
-        answer=answer,
-        full_message=matched_source_text,
-        prev_assistant_text=prev_assistant_text or (question if question_verified else ""),
-        require_session_context=verification_level == "verified",
-        max_amount=args.max_amount, currency=args.currency or "",
-        companion_hold_ops=[operation] if args.verify_origin else (),
-        where="create-approval",
-    )
-    question_verified = bool(sem["question_verified"])
+    if args.verify_origin:
+        # A forwarded grant carries the original decision, never a new reading of its text.
+        decision = dict(ver["origin_decision"], project=project, max_amount=args.max_amount,
+                        currency=(args.currency or "").strip(), valid_until=args.valid_until)
+        decision_json = json.dumps(decision, ensure_ascii=False, sort_keys=True)
+    else:
+        sem = _validate_owner_authorization_semantics(
+            action=action, operation=operation, params=params_obj, project=project, question=question,
+            answer=answer, full_message=matched_source_text, prev_assistant_text=prev_assistant_text,
+            require_session_context=verification_level == "verified", max_amount=args.max_amount,
+            currency=args.currency or "", valid_until=args.valid_until, where="create-approval",
+        )
+        question_verified = bool(sem["question_verified"])
+        decision_json = sem["decision_json"]
 
-    consent_key = _compute_consent_key(
+    consent_key = ver["origin_consent_key"] if args.verify_origin else _compute_consent_key(
         root_origin_db=root_origin_db,
         root_origin_ref=root_origin_ref,
         origin_db=origin_db,
@@ -10944,6 +11065,7 @@ def cmd_create_approval(args: argparse.Namespace) -> None:
                     "session_log_event": session_log_event,
                     "owner_event_at": owner_event_at,
                     "question_verified": question_verified,
+                    "decision_bound": bool(decision_json),
                     "consent_key": consent_key,
                     "verification_level": verification_level,
                 },
@@ -10961,10 +11083,10 @@ def cmd_create_approval(args: argparse.Namespace) -> None:
                     source_object_id, project, action, operation, params_json, question_text,
                     owner_answer_verbatim, consent_key, source_ref, origin_db, origin_id, origin_ref,
                     root_origin_db, root_origin_ref, session_log_ref, session_log_event,
-                    owner_event_at, question_verified, matched_source_text, utterance_id,
+                    owner_event_at, question_verified, matched_source_text, decision_json, utterance_id,
                     verification_level, verified_at, max_amount, currency, valid_until,
                     status, created_at, updated_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'available',?,?)
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'available',?,?)
                 """,
                 (
                     args.source_object_id,
@@ -10986,6 +11108,7 @@ def cmd_create_approval(args: argparse.Namespace) -> None:
                     owner_event_at,
                     1 if question_verified else 0,
                     matched_source_text,
+                    decision_json,
                     utterance_id,
                     verification_level,
                     verified_at,
@@ -11023,6 +11146,7 @@ def cmd_create_approval(args: argparse.Namespace) -> None:
                 "session_log_event": session_log_event,
                 "owner_event_at": owner_event_at,
                 "question_verified": question_verified,
+                "decision_bound": bool(decision_json),
                 "consent_key": consent_key,
                 "verification_level": verification_level,
             },
@@ -11128,6 +11252,7 @@ def _reserve_origin_approval_atomic(
                 where="reserve-approval",
                 code=HOLD_BLOCKED_EXIT_CODE,
             )
+        _stored_decision(oconn, origin_approval_id, "reserve-approval")
         ocols = _table_columns(oconn, "approvals")
         op_expr = "operation" if "operation" in ocols else "''"
         rr_expr = "reconciliation_required" if "reconciliation_required" in ocols else "0"
@@ -11220,6 +11345,13 @@ def _reserve_origin_approval_atomic(
             if norm_caller is None or norm_caller != o_params:
                 oconn.rollback()
                 die(f"essential parameters mismatch with origin approval:{origin_approval_id}", where="reserve-approval", code=3)
+        elif caller_params is not None and _normalize_approval_params(str(o_act), caller_params):
+            oconn.rollback()
+            die(
+                f"origin approval:{origin_approval_id} does not authorize parameters",
+                where="reserve-approval",
+                code=3,
+            )
         cur = oconn.execute(
             """
             UPDATE approvals
@@ -11328,6 +11460,7 @@ def cmd_reserve_approval(args: argparse.Namespace) -> None:
                 where="reserve-approval",
                 code=3,
             )
+        decision = _stored_decision(conn, aid, "reserve-approval")
         if int(a_rec_req or 0) != 0:
             conn.rollback()
             die(
@@ -11441,6 +11574,8 @@ def cmd_reserve_approval(args: argparse.Namespace) -> None:
         norm_caller_params = (
             _normalize_approval_params(str(action), caller_params) if caller_params is not None else None
         )
+        if norm_caller_params is None and decision["basis"]["kind"] == "application":
+            norm_caller_params = {"recipient": decision["basis"]["recipient"]}
         if stored_params:
             if norm_caller_params is None:
                 conn.rollback()
@@ -11457,6 +11592,13 @@ def cmd_reserve_approval(args: argparse.Namespace) -> None:
                     where="reserve-approval",
                     code=3,
                 )
+        elif norm_caller_params:
+            conn.rollback()
+            die(
+                f"approval #{aid} does not authorize parameters; pass an empty --params JSON",
+                where="reserve-approval",
+                code=3,
+            )
 
         # Single authoritative reservation across the ENTIRE upstream chain (root center first, then intermediaries!)
         if a_odb and str(a_oref or "").strip():
@@ -11524,6 +11666,7 @@ def cmd_reserve_approval(args: argparse.Namespace) -> None:
             "approval_id": aid,
             "project": effective_project,
             "action": str(action),
+            "decision": decision,
             "operations_checked": sorted(set([*check_ops, *origin_ops_checked])),
             "status": "reserved",
             "reserved_by": by,
@@ -11934,12 +12077,12 @@ def cmd_record_order(args: argparse.Namespace) -> None:
                 norm_part["_slot"] = _validate_consent_slot(str(part.get("consent_slot") or ""), pverb, norm_part["_params"], where="record-order")
             validated_parts.append(norm_part)
 
-        if any(p["category"] == "one_off_approval" for p in validated_parts):
-            covered = {_strip_terminal_dot(p["verbatim"]) for p in validated_parts}
-            if any(_strip_terminal_dot(sentence) not in covered and not any(
-                sentence in p["verbatim"] for p in validated_parts
-            ) for sentence in _SENTENCE_SPLIT_RE.split(full_verbatim) if sentence.strip()):
-                die("incomplete mixed message: every sentence must be accounted for", where="record-order", code=3)
+        def fragments(text: str) -> List[str]:
+            return [_strip_terminal_dot(v) for v in _SENTENCE_SPLIT_RE.split(text) if v.strip()]
+
+        covered = [s for p in validated_parts for s in fragments(p["verbatim"])]
+        if sorted(covered) != sorted(fragments(full_verbatim)):
+            die("incomplete mixed message: account for every sentence once", where="record-order", code=3)
         # Defect 4: Reject issuing a standalone approval when the mixed message has an unextracted restriction!
         unextracted = _detect_unextracted_mixed_restriction(full_verbatim, validated_parts)
         if unextracted:
@@ -11992,6 +12135,8 @@ def cmd_record_order(args: argparse.Namespace) -> None:
                 require_timestamp=has_approval_part,
                 where="record-order",
             )
+            if has_approval_part:
+                _require_session_log_center(sver, where="record-order")
             verification_level = "verified"
             verified_at = ts
             session_log_ref = sver["session_log_ref"]
@@ -12016,11 +12161,12 @@ def cmd_record_order(args: argparse.Namespace) -> None:
                     full_message=full_verbatim,
                     prev_assistant_text=prev_assistant_text,
                     require_session_context=True,
-                    max_amount=p.get("max_amount"), currency=p.get("currency") or "",
+                    max_amount=p.get("max_amount"), currency=p.get("currency") or "", valid_until=p.get("valid_until"),
                     companion_hold_ops=companion_hold_ops,
                     where="record-order",
                 )
                 p["_question_verified"] = bool(sem["question_verified"])
+                p["_decision_json"] = sem["decision_json"] if verification_level == "verified" else ""
 
         if args.dry_run:
             json.dump(
@@ -12491,9 +12637,9 @@ def cmd_record_order(args: argparse.Namespace) -> None:
                                 source_object_id, project, action, operation, params_json, question_text,
                                 owner_answer_verbatim, consent_key, source_ref, origin_db, origin_id, origin_ref,
                                 session_log_ref, session_log_event, owner_event_at, question_verified,
-                                matched_source_text, utterance_id, verification_level, verified_at, max_amount,
+                                matched_source_text, decision_json, utterance_id, verification_level, verified_at, max_amount,
                                 currency, valid_until, status, created_at, updated_at
-                            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'available',?,?)
+                            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'available',?,?)
                             """,
                             (
                                 p.get("source_object_id"),
@@ -12513,6 +12659,7 @@ def cmd_record_order(args: argparse.Namespace) -> None:
                                 owner_event_at,
                                 1 if p.get("_question_verified") else 0,
                                 full_verbatim,
+                                p["_decision_json"],
                                 uid,
                                 verification_level,
                                 verified_at,

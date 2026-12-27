@@ -771,6 +771,7 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
             + "\n",
             encoding="utf-8",
         )
+        log_file.write_text(json.dumps({"type":"session_meta", "payload":{"cwd":str(self.repo)}}) + "\n" + log_file.read_text())
         p_roots = mock.patch.object(MEMGRAPH, "_trusted_transcript", side_effect=lambda path: path.parent == Path(log_dir.name).resolve())
         p_roots.start()
         self.addCleanup(p_roots.stop)
@@ -906,7 +907,7 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
             answer = f"Замени правило #{old}."
             with tempfile.TemporaryDirectory() as temp:
                 log = Path(temp) / "owner.jsonl"
-                log.write_text(json.dumps({"type":"USER_INPUT", "source":"USER_EXPLICIT",
+                log.write_text(json.dumps({"type":"USER_INPUT", "source":"USER_EXPLICIT", "cwd":str(self.repo),
                     "created_at":time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now + 60)),
                     "content":answer}), encoding="utf-8")
                 with mock.patch.object(MEMGRAPH, "_trusted_transcript", side_effect=lambda path: path == log.resolve()):

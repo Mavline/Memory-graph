@@ -46,6 +46,14 @@ class GovernanceAndOrdersTests(EndToEndLifecycleTests):
         )
         p_roots.start()
         self.addCleanup(p_roots.stop)
+        # Synthetic sessions have no runtime cwd. Bind each once, at its issuing fixture.
+        centers = {}
+        native_center = MEMGRAPH._session_log_center_db
+        def fixture_center(path):
+            return native_center(path) or centers.setdefault(path, MEMGRAPH.resolve_db_path())
+        center = mock.patch.object(MEMGRAPH, "_session_log_center_db", side_effect=fixture_center)
+        center.start()
+        self.addCleanup(center.stop)
 
     def _owner_log(
         self,
@@ -777,6 +785,7 @@ class GovernanceAndOrdersTests(EndToEndLifecycleTests):
         )
         self.assertEqual(code_jobs, 0)
         self.assertEqual(res_jobs["status"], "reserved")
+        self.assertEqual(res_jobs["decision"]["params"], {"recipient": "Dataiku"})
 
         # Regression #4a & #4b: duplicate origin registration blocked + single-center cross-DB reservation
         orch_repo, orch_db = self._make_separate_db()
@@ -2123,6 +2132,40 @@ class GovernanceAndOrdersTests(EndToEndLifecycleTests):
         )
         self.assertEqual(rc_fwd_unv, 3)
 
+    def test_session_can_issue_only_at_its_own_center(self):
+        center, db = self._make_separate_db()
+        answer = "Да, отправь заказ 45"
+        log = Path(self._owner_log(answer))
+        log.write_text(json.dumps({"type":"session_meta", "payload":{"cwd":str(center)}}) + "\n" + log.read_text())
+        grant = ("create-approval", "--actor", "owner", "--action", "send_bid", "--operation", "send",
+                 "--project", "freelance", "--question", "Отправить заказ 45?", "--answer", answer)
+        verify = ("--verify-session-log", str(log))
+        self.assertEqual(self._run_cli_with_exit(*grant, *verify)[1], 3)
+        raw = self._run_cli("record-utterance", "--actor", "owner", "--source-ref", "copy:1",
+                            "--verbatim", answer, *verify)
+        self.assertEqual(self._run_cli_with_exit(*grant, "--utterance-id", str(raw["utterance_id"]))[1], 3)
+        root, code = self._run_in_repo(center, db, *grant, *verify)
+        self.assertEqual(code, 0)
+        forwarding = ("--origin-db", str(db), "--origin-id", f"approval:{root['approval_id']}")
+        declared = self._run_cli(*grant, *forwarding, "--params", '{"order_id":45}')
+        self._run_cli("verify-origin", "--id", f"approval:{declared['approval_id']}")
+        local = self._run_cli("list-approvals")["approvals"][0]
+        self.assertEqual(local["session_log_event"], root["session_log_event"])
+        self.assertEqual(local["consent_key"], root["consent_key"])
+        self.assertTrue(local["decision_bound"])
+
+    def test_recipient_bound_without_caller_supplied_params(self):
+        answer = "Да, отправь Dataiku"
+        grant = self._run_cli("create-approval", "--actor", "owner", "--project", "my-job-search-state",
+                              "--action", "send_job_application", "--operation", "send",
+                              "--question", "Отправить Dataiku?", "--answer", answer,
+                              "--verify-session-log", self._owner_log(answer))
+        self.assertEqual(grant["params"], {"recipient": "Dataiku"})
+        reserve = ("reserve-approval", "--id", str(grant["approval_id"]), "--by", "test", "--params")
+        for value in ("{}", '{"recipient":"Other"}'):
+            self.assertEqual(self._run_cli_with_exit(*reserve, value)[1], 3)
+        self.assertEqual(self._run_cli_with_exit(*reserve, '{"recipient":"Dataiku"}')[1], 0)
+
     # =========================================================================
     # Codex Re-review (5edb0ed) Regression Suite: Defects 1-5 & 7
     # =========================================================================
@@ -2916,6 +2959,106 @@ class GovernanceAndOrdersTests(EndToEndLifecycleTests):
             "close-order", "--id", str(simple), "--status", "done", "--outcome", "Сборка зелёная",
         )
         self.assertEqual(closed_s["status"], "done")
+
+
+    def test_wf17_owner_decision_is_separate_from_source_and_proposed_scope(self):
+        def issue(project, action, op, answer, params, question="Выполнить?"):
+            opts = ["--operation", op] if op else []
+            return self._run_cli_with_exit(
+                "create-approval", "--actor", "owner", "--project", project, "--action", action,
+                "--question", question, "--answer", answer, "--params", json.dumps(params),
+                "--verify-session-log", self._owner_log(answer, prev_question=question), *opts)
+
+        for text in ("Возобнови проект freelance, только поиск.",
+                     "Возобнови работу во freelance полностью, за исключением отправки.",
+                     "Возобнови всю работу scribe, а freelance оставь на паузе.",
+                     "Возобнови всю работу freelance со следующего понедельника."):
+            self.assertEqual(issue("freelance", "lift_hold", "", text, {"operations": ["all"]})[1], 3)
+        for text in ("Возобнови проект freelance, только поиск.", "Возобновляем только поиск."):
+            self.assertEqual(issue("freelance", "lift_hold", "", text, {"operations": ["search"]},
+                                   "Возобновить только поиск во freelance?")[1], 0)
+        for text in ("Я не разрешаю отправлять заявку 45.", "Отправь заявку 45 после моего подтверждения.",
+                     "Отправь мне черновик заявки 45 на проверку.", "Давай обсудим отправку заявки 45.",
+                     "Заявку 45 одобряю, если хватит Connects.", "Отправь заявку 45 после созвона."):
+            self.assertEqual(issue("freelance", "send_bid", "send", text, {"order_id": 45})[1], 3)
+        for text in ("Переведи правило № 1 на английский язык.", "Проверь, можно ли перевести правило № 1 в поручения."):
+            self.assertEqual(issue("scribe", "reclassify_record", "", text, {"target_id": 1})[1], 3)
+
+        terms = {"environment": "production"}
+        for text in ("Подготовь релиз scribe к деплою.", "Разрешаю деплой scribe только на staging."):
+            self.assertEqual(issue("scribe", "deploy", "deploy", text, terms)[1], 3)
+        ok, rc = issue("scribe", "deploy", "deploy", "Разрешаю деплой scribe только на staging.",
+                       {"environment": "staging"})
+        self.assertEqual((rc, ok["decision_bound"]), (0, True))
+        self.assertEqual(self._run_cli_with_exit("reserve-approval", "--id", str(ok["approval_id"]),
+                         "--by", "test", "--params", json.dumps(terms))[1], 3)
+        unbound, rc = issue("scribe", "deploy", "deploy", "Да, подтверждаю деплой в staging", {})
+        self.assertEqual((rc, unbound["verification_level"], unbound["decision_bound"]), (0, "verified", False))
+        self.assertEqual(self._run_cli_with_exit("reserve-approval", "--id", str(unbound["approval_id"]),
+                         "--by", "test", "--params", '{"environment":"staging"}')[1], 3)
+
+        title = "scribe — gpt-5.6-terra — проверяющий"
+        params = {"project": "scribe", "model": "gpt-5.6-terra", "role": "проверяющий"}
+        text = "Открой окно проекта scribe с моделью gpt-5.6-terra и ролью проверяющий"
+        for suffix, extra in [(" без удалённого доступа.", {"remote_control": "scribe-rc"}),
+                              (" --effort high.", {"effort": "low"})]:
+            self.assertEqual(issue("scribe", "window_launch", "window_launch", text + suffix,
+                                   dict(params, **extra))[1], 3)
+        self.assertEqual(issue("scribe", "window_close", "window_close", f"Закрой окно «{title}».",
+                         dict(params, window_name=title.replace("проверяющий", "исполнитель")))[1], 3)
+
+    def test_wf17_no_authority_without_center_or_complete_question(self):
+        grant = ("create-approval", "--actor", "owner", "--project", "freelance", "--action", "send_bid",
+                 "--operation", "send", "--question", "Отправить заказ 45?", "--answer", "Да",
+                 "--params", '{"order_id":45}', "--verify-session-log")
+        qualified = self._owner_log("Да", prev_question="Только после проверки. Отправить заказ 45?")
+        self.assertEqual(self._run_cli_with_exit(*grant, qualified)[1], 3)
+        log = self._owner_log("Да", prev_question="Отправить заказ 45?")
+        with mock.patch.object(MEMGRAPH, "_session_log_center_db", return_value=None):
+            self.assertEqual(self._run_cli_with_exit(*grant, log)[1], 3)
+            raw = self._run_cli("record-utterance", "--actor", "owner", "--source-ref", "source:1",
+                                "--verbatim", "Да", "--verify-session-log", log)
+            self.assertEqual((raw["verification_level"], raw["session_log_event"]), ("verified", ""))
+
+    def test_wf17_confirmation_binds_whole_prior_question(self):
+        terms = {"action": "send_message", "project": "example", "operation": "send",
+                 "params": {"recipient": "reviewer", "target_id": 123}}
+        question = "Подтвердить действие " + json.dumps(terms, ensure_ascii=False, sort_keys=True) + "?"
+        log = self._owner_log("Да", prev_question=question)
+        for recipient, code in (("customer", 3), ("reviewer", 0)):
+            params = dict(terms["params"], recipient=recipient)
+            r, rc = self._run_cli_with_exit(
+                "create-approval", "--actor", "owner", "--project", "example", "--action", "send_message",
+                "--operation", "send", "--question", question, "--answer", "Да", "--params", json.dumps(params),
+                "--verify-session-log", log)
+            self.assertEqual(rc, code)
+        self.assertTrue(r["decision_bound"])
+        result = self._run_cli("reserve-approval", "--id", str(r["approval_id"]), "--by", "test",
+                               "--params", json.dumps(terms["params"]))
+        self.assertEqual(result["decision"]["params"], terms["params"])
+
+    def test_wf17_incomplete_split_cannot_discard_stop_without_an_approval(self):
+        task = {"category": "operational_order", "verbatim": "Проверь остаток Connects."}
+        stop = {"category": "temporary_hold", "verbatim": "До проверки ничего не отправляй.",
+                "project": "freelance", "operations": "send", "reason": "Пауза"}
+        msg = task["verbatim"] + " " + stop["verbatim"]
+        argv = ["record-order", "--actor", "owner", "--category", "mixed", "--source-ref", "owner:split",
+                "--verbatim", msg, "--no-embed", "--parts-json"]
+        self.assertEqual(self._run_cli_with_exit(*argv, json.dumps([task]))[1], 3)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM owner_utterances WHERE parse_status='parsed_complete'").fetchone()[0], 0)
+        self.assertEqual(self._run_cli_with_exit(*argv, json.dumps([task, stop]))[1], 0)
+        self.assertEqual(self._run_cli_with_exit("check-hold", "--project", "freelance", "--operation", "send")[1], 10)
+
+    def test_wf17_open_or_contradictory_status_is_not_a_closure(self):
+        for reason, evidence in [("Вакансия не закрыта, работодатель рассматривает кандидатов", ""),
+                                 ("Вакансия открыта. Срок подачи не истёк.", ""),
+                                 ("Вакансия закрыта", "Статус на сайте: вакансия открыта")]:
+            entry = {"id": "vac-2", "reason": reason}
+            if evidence:
+                entry.update(closure_type="closed_by_external", evidence=evidence)
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failure:
+                MEMGRAPH._parse_tracked_items(json.dumps([entry]), kind="obsolete", where="order-status")
+            self.assertEqual(failure.exception.code, 3)
 
 
 # Inherit fixtures only, not EndToEndLifecycleTests test methods.
