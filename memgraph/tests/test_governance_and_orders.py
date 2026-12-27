@@ -1593,6 +1593,16 @@ class GovernanceAndOrdersTests(EndToEndLifecycleTests):
         )
         self.assertEqual(rc_vha_block, 3)
 
+        # Reject retargeting and partial registration even before any origin exists.
+        for target, op in (("scribe", "all"), ("videomaker_app", "search")):
+            for mode in (["--dry-run"], []):
+                _, rc = self._run_in_repo(
+                    vm_repo, vm_db, "promote-legacy-hold", "--source-id", str(d6823),
+                    "--project", target, "--operations", op, "--verbatim", quote,
+                    "--reason", "Test stop", *mode,
+                )
+                self.assertEqual(rc, 3, (target, op, mode))
+
         # Promote decision #6823 preserving original object_type='decision' (no fake claim!)
         p1, rc_p1 = self._run_in_repo(
             vm_repo, vm_db,
@@ -3552,6 +3562,31 @@ class GovernanceAndOrdersTests(EndToEndLifecycleTests):
             self.assertEqual(self._run_cli_with_exit("record-order", "--project", "freelance", "--actor",
                              "owner", "--category", "mixed", "--verbatim", text, "--source-ref", text,
                              "--parts-json", json.dumps([part]), "--no-embed")[1], 3)
+
+    def test_reported_project_stop_is_bound_to_its_recipient(self):
+        for target, text in (("videomaker_app", "Я сказал видеомейкеру ничего не делать."),
+                             ("videomaker_app", "«Я сказал видеомейкеру ничего не делать»"),
+                             ("videomaker_app", "Владелец, дословно: «Я сказал видеомейкеру ничего не делать.»"),
+                             ("freelance", "Я уже сказал фрилансу ничего не делать."),
+                             ("demo_app", "Я сказал проекту demo_app ничего не делать.")):
+            args = ["--actor", "owner", "--verbatim", text]
+            direct = ["set-hold", *args, "--reason", "Test", "--operations", "search"]
+            self.assertEqual(self._run_cli_with_exit(*direct, "--project", "scribe")[1], 3)
+            self.assertEqual(self._run_cli(*direct, "--project", target)["operations"], ["all"])
+            for op in ("search", "send", "autonomous_run"):
+                self.assertEqual(self._run_cli_with_exit(
+                    "check-hold", "--project", target, "--operation", op)[1], 10)
+            for project, op, rc in (("scribe", "all", 3), (target, "search", 3), (target, "all", 0)):
+                part = dict(category="temporary_hold", verbatim=text, operations=op,
+                            reason="Test", project=project)
+                self.assertEqual(self._run_cli_with_exit(
+                    "record-order", *args, "--category", "mixed", "--source-ref", text, "--no-embed",
+                    "--project", project, "--parts-json", json.dumps([part]), "--dry-run")[1], rc,
+                    (text, project, op))
+        self.assertEqual(self._run_cli(
+            "set-hold", "--actor", "owner", "--project", "freelance", "--operations", "send",
+            "--reason", "Test", "--dry-run", "--verbatim", "Я сказал с этой заявкой ничего не делать."
+        )["operations"], ["send"])
 
     def test_m7_timed_hold_preserves_the_stated_deadline(self):
         args = ["set-hold", "--actor", "owner", "--project", "freelance", "--operations", "send",

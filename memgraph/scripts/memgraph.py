@@ -275,9 +275,11 @@ _INFO_REQUEST_OPENING_RE = re.compile(
     re.I,
 )
 _FULL_PROJECT_STOP_RE = re.compile(
-    r"(?:^|[.!?;]\s*)(?:(?:я\s+сказал\s+)?проект\s+[\w.-]+\s+остановить\s+полностью|"
-    r"(?:во?\s+(?:проекте\s+)?(?:[a-z0-9_.-]+|фрилансе)\s+)?ничего\s+не\s+дела(?:й|ть))"
-    r"(?=\s*(?:[.!;]|$|,\s*поиск\s+в\s+том\s+числе))", re.I,
+    r"(?:^|[«.!?;]\s*)(?:(?:я\s+сказал\s+)?проект\s+[\w.-]+\s+остановить\s+полностью|"
+    r"(?:(?:во?\s+(?:проекте\s+)?(?:[a-z0-9_.-]+|фрилансе)|"
+    r"(?:я\s+(?:уже\s+)?сказала?\s+)?(?:проекту\s+)?"
+    r"(?P<recipient>видеомейкеру|фрилансу|[a-z0-9_][a-z0-9_.-]*))\s+)?ничего\s+не\s+дела(?:й|ть))"
+    r"(?=\s*(?:[.!;»]|$|,\s*поиск\s+в\s+том\s+числе))", re.I,
 )
 _CLAUSE_NEGATION_RE = re.compile(
     r"(?:^\s*(?:нет|неа|не\s+надо|не\s+нужно|нельзя|запрещаю|стоп|no|nope|don['’]?t|do\s+not|never|stop)\b|"
@@ -2166,9 +2168,14 @@ def _stored_decision(conn: sqlite3.Connection, aid: int, where: str) -> Dict[str
 def _named_hold_projects(text: str, project: str) -> Set[str]:
     text = _normalize_verbatim(text).casefold()
     identifier = r"([a-z0-9_][a-z0-9_.-]*[a-z0-9_-]|фриланс[еау]?)\b"
+    # A project addressed in a reported stop may occur only in the dative.
+    # Do not treat a mention elsewhere in the message as an addressee.
+    aliases = {"видеомейкеру": "videomaker_app", "фрилансу": "freelance"}
+    recipients = {aliases.get(name, name) for m in _FULL_PROJECT_STOP_RE.finditer(text)
+                  if (name := m.group("recipient"))}
     words = set(re.findall(r"\b" + identifier, text))
     if not words:
-        return set()
+        return recipients
     # A project with existing rights or restrictions can occur anywhere in the
     # stop. An unfamiliar verb must not redirect that stop to a different project.
     known = {"freelance", "my-job-search-state", target_repo_root().name.casefold(),
@@ -2182,7 +2189,7 @@ def _named_hold_projects(text: str, project: str) -> Set[str]:
                         f"SELECT DISTINCT project FROM {table} WHERE project != ''"))
         finally:
             db.close()
-    named = words & known
+    named = (words & known) | recipients
     # Also match a first mention. A time or delivery channel after a preposition
     # does not name a project ("в 22", "в Telegram").
     quoted = r"[«\"'`]?" + identifier + r"[»\"'`]?"
