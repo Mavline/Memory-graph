@@ -2122,20 +2122,41 @@ def _stored_decision(conn: sqlite3.Connection, aid: int, where: str) -> Dict[str
 def _validate_hold_project(text: str, project: str, *, where: str) -> None:
     """An explicit project in a stop applies even if the grant came in an earlier turn."""
     text = _normalize_verbatim(text).casefold()
-    identifier = r"[«\"'`]?([a-z0-9_][a-z0-9_.-]*[a-z0-9_-]|фриланс[еау]?)\b[»\"'`]?"
-    named = re.findall(r"\b(проект(?:е|а|у)?|project|во?|для|по|останови(?:ть)?)\s+" + identifier, text)
-    named.extend(("", name) for name in re.findall(
-        r"(?:^|[.!?]\s+)" + identifier + r"\s+(?:пока\s+)?(?:не\b|ничего\s+не\b|останови|на паузу)", text
-    ))
-    for prefix, name in named:
-        # The first stop may precede every grant. Times and delivery channels
-        # after a preposition do not identify a project ("в 22", "в Telegram").
-        if prefix == "по" and name in ("connects", "api"):
-            continue
+    identifier = r"([a-z0-9_][a-z0-9_.-]*[a-z0-9_-]|фриланс[еау]?)\b"
+    words = set(re.findall(r"\b" + identifier, text))
+    if not words:
+        return
+    # A project with existing rights or restrictions can occur anywhere in the
+    # stop. An unfamiliar verb must not redirect that stop to a different project.
+    known = {"freelance", "my-job-search-state", target_repo_root().name.casefold(),
+             "фриланс", "фрилансе", "фриланса", "фрилансу"}
+    if words - known - {project.casefold()}:
+        db = sqlite3.connect(resolve_db_path().as_uri() + "?mode=ro", uri=True)
+        try:
+            for table in ("approvals", "holds"):
+                if _has_table(db, table):
+                    known.update(row[0].casefold() for row in db.execute(
+                        f"SELECT DISTINCT project FROM {table} WHERE project != ''"))
+        finally:
+            db.close()
+    named = words & known
+    # Also match a first mention. A time or delivery channel after a preposition
+    # does not name a project ("в 22", "в Telegram").
+    quoted = r"[«\"'`]?" + identifier + r"[»\"'`]?"
+    references = re.findall(
+        r"\b(проект(?:е|а|у)?|project|во?|для|по|останови(?:ть)?|не возобновляй)\s+" + quoted, text)
+    references.extend(("", name) for name in re.findall(
+        r"(?:^|[.!?]\s+)" + quoted + r"\s+(?:пока\s+)?(?:останови|не\b|ничего\s+не\b)", text))
+    references.extend(("", name) for name in re.findall(
+        r"\b" + quoted + r"\s+(?:пока\s+)?на пауз[уе]\b", text))
+    for prefix, name in references:
         if prefix in ("в", "во", "для", "по", "") and (
             name.isdecimal() or name in ("telegram", "whatsapp", "slack", "gmail", "email", "upwork", "linkedin")
+            or (prefix == "по" and name in ("connects", "api"))
         ):
             continue
+        named.add(name)
+    for name in named:
         if name in ("фриланс", "фрилансе", "фриланса", "фрилансу"):
             name = "freelance"
         if name != project.casefold():

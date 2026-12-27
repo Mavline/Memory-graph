@@ -3278,6 +3278,7 @@ class GovernanceAndOrdersTests(EndToEndLifecycleTests):
                   "--project", "scribe", "--dry-run", "--verbatim"]
         self.assertEqual(self._run_cli_with_exit(*direct, "Для video_maker ничего не отправляй.")[1], 3)
         self.assertEqual(self._run_cli_with_exit(*direct, "В 22 ничего не отправляй в Telegram.")[1], 0)
+        self.assertEqual(self._run_cli_with_exit(*direct, "До пополнения Connects ничего не отправляй.")[1], 0)
 
     def test_named_stop_without_project_keyword(self):
         args = ["set-hold", "--actor", "owner", "--operations", "all", "--reason", "Стоп",
@@ -3286,6 +3287,25 @@ class GovernanceAndOrdersTests(EndToEndLifecycleTests):
                      "По freelance ничего не отправлять.", "Freelance пока не возобновлять."):
             for project, rc in (("scribe", 3), ("freelance", 0)):
                 self.assertEqual(self._run_cli_with_exit(*args, text, "--project", project)[1], rc, text)
+
+    def test_hold_project_is_independent_of_the_pause_wording(self):
+        task = dict(category="operational_order", verbatim="Проверь статус.")
+        for name, phrase in (("freelance", "Оставь freelance на паузе."),
+                             ("freelance", "Не возобновляй freelance."),
+                             ("my-job-search-state", "Не возобновляй my-job-search-state."),
+                             ("client_app", "Оставь client_app на паузе."),
+                             ("client_app", "Пауза для команды client_app сохраняется.")):
+            stop = dict(category="temporary_hold", verbatim=phrase, operations="all", project="scribe", reason="Пауза")
+            msg = task["verbatim"] + " " + phrase
+            args = ["record-order", "--category", "mixed", "--actor", "owner", "--source-ref", "fixture",
+                    "--verbatim", msg, "--verify-session-log", self._owner_log(msg), "--no-embed", "--parts-json"]
+            before = self.db.execute("SELECT COUNT(*) FROM owner_utterances").fetchone()[0]
+            self.assertEqual(self._run_cli_with_exit(*args, json.dumps([task, stop]))[1], 3, phrase)
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM owner_utterances").fetchone()[0], before)
+            stop["project"] = name
+            self._run_cli(*args, json.dumps([task, stop]))
+            self.assertEqual(self._run_cli_with_exit("check-hold", "--project", name, "--operation", "send")[1], 10)
+            self.assertEqual(self._run_cli_with_exit("check-hold", "--project", "scribe", "--operation", "send")[1], 0)
 
     def test_unsent_items_cannot_clear_the_remainder(self):
         oid = str(self._run_cli("open-order", "--actor", "owner", "--title", "Подать 7 откликов",
