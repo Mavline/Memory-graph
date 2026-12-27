@@ -2122,25 +2122,19 @@ def _stored_decision(conn: sqlite3.Connection, aid: int, where: str) -> Dict[str
 def _validate_hold_project(text: str, project: str, *, where: str) -> None:
     """An explicit project in a stop applies even if the grant came in an earlier turn."""
     named = re.findall(
-        r"\b(проект(?:е|а|у)?|project|во?|для)\s+[«\"']?"
+        r"\b(проект(?:е|а|у)?|project|во?|для)\s+[«\"'`]?"
         r"([a-z0-9_][a-z0-9_.-]*[a-z0-9_-]|фриланс(?:е|а)?)\b",
         _normalize_verbatim(text).casefold(),
     )
-    if not named:
-        return
-    # A time or channel ("в 22", "в Telegram") is not a project reference.
-    known = {"freelance", "my-job-search-state", target_repo_root().name.casefold()}
-    conn = sqlite3.connect(resolve_db_path().as_uri() + "?mode=ro", uri=True)
-    try:
-        if _has_table(conn, "approvals"):
-            known.update(r[0].casefold() for r in conn.execute("SELECT DISTINCT project FROM approvals WHERE project!=''"))
-    finally:
-        conn.close()
     for prefix, name in named:
+        # The first stop may precede every grant. Times and delivery channels
+        # after a preposition do not identify a project ("в 22", "в Telegram").
+        if prefix in ("в", "во", "для") and (
+            name.isdecimal() or name in ("telegram", "whatsapp", "slack", "gmail", "email", "upwork", "linkedin")
+        ):
+            continue
         if name in ("фриланс", "фрилансе", "фриланса"):
             name = "freelance"
-        if prefix in ("в", "во", "для") and name not in known:
-            continue
         if name != project.casefold():
             die("hold project differs from the project named by the owner", where=where, code=3)
 
