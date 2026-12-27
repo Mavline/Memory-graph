@@ -2121,19 +2121,22 @@ def _stored_decision(conn: sqlite3.Connection, aid: int, where: str) -> Dict[str
 
 def _validate_hold_project(text: str, project: str, *, where: str) -> None:
     """An explicit project in a stop applies even if the grant came in an earlier turn."""
-    named = re.findall(
-        r"\b(проект(?:е|а|у)?|project|во?|для)\s+[«\"'`]?"
-        r"([a-z0-9_][a-z0-9_.-]*[a-z0-9_-]|фриланс(?:е|а)?)\b",
-        _normalize_verbatim(text).casefold(),
-    )
+    text = _normalize_verbatim(text).casefold()
+    identifier = r"[«\"'`]?([a-z0-9_][a-z0-9_.-]*[a-z0-9_-]|фриланс[еау]?)\b[»\"'`]?"
+    named = re.findall(r"\b(проект(?:е|а|у)?|project|во?|для|по|останови(?:ть)?)\s+" + identifier, text)
+    named.extend(("", name) for name in re.findall(
+        r"(?:^|[.!?]\s+)" + identifier + r"\s+(?:пока\s+)?(?:не\b|ничего\s+не\b|останови|на паузу)", text
+    ))
     for prefix, name in named:
         # The first stop may precede every grant. Times and delivery channels
         # after a preposition do not identify a project ("в 22", "в Telegram").
-        if prefix in ("в", "во", "для") and (
+        if prefix == "по" and name in ("connects", "api"):
+            continue
+        if prefix in ("в", "во", "для", "по", "") and (
             name.isdecimal() or name in ("telegram", "whatsapp", "slack", "gmail", "email", "upwork", "linkedin")
         ):
             continue
-        if name in ("фриланс", "фрилансе", "фриланса"):
+        if name in ("фриланс", "фрилансе", "фриланса", "фрилансу"):
             name = "freelance"
         if name != project.casefold():
             die("hold project differs from the project named by the owner", where=where, code=3)

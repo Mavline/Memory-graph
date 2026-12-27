@@ -442,7 +442,7 @@ class GovernanceAndOrdersTests(EndToEndLifecycleTests):
                 "--project", self.repo.name,
                 "--operations", "search,send",
                 "--reason", "Остановить поиск и отправку до решения по Connects",
-                "--verbatim", "Полностью остановить фриланс до моего решения по Connects",
+                "--verbatim", f"Полностью остановить {self.repo.name} до моего решения по Connects",
                 "--release-condition", "прямое разрешение владельца после решения по Connects",
             )
             hid = hold["hold_id"]
@@ -3278,6 +3278,14 @@ class GovernanceAndOrdersTests(EndToEndLifecycleTests):
                   "--project", "scribe", "--dry-run", "--verbatim"]
         self.assertEqual(self._run_cli_with_exit(*direct, "Для video_maker ничего не отправляй.")[1], 3)
         self.assertEqual(self._run_cli_with_exit(*direct, "В 22 ничего не отправляй в Telegram.")[1], 0)
+
+    def test_named_stop_without_project_keyword(self):
+        args = ["set-hold", "--actor", "owner", "--operations", "all", "--reason", "Стоп",
+                "--dry-run", "--verbatim"]
+        for text in ("Полностью остановить фриланс до моего решения по Connects",
+                     "По freelance ничего не отправлять.", "Freelance пока не возобновлять."):
+            for project, rc in (("scribe", 3), ("freelance", 0)):
+                self.assertEqual(self._run_cli_with_exit(*args, text, "--project", project)[1], rc, text)
 
     def test_unsent_items_cannot_clear_the_remainder(self):
         oid = str(self._run_cli("open-order", "--actor", "owner", "--title", "Подать 7 откликов",
