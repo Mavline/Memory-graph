@@ -1370,18 +1370,25 @@ def _normalize_approval_params(action: str, params_obj: Dict[str, Any]) -> Dict[
     return {k: out[k] for k in sorted(out)}
 
 
-def _validate_consent_slot(consent_slot: str, answer: str, params: Dict[str, Any], *, where: str) -> str:
-    """Only the concrete order named in an explicit enumeration can split consent."""
-    slot = consent_slot.strip()
-    ids = re.search(r"\b(?:заказ\w*|заявк\w*|orders?|bids?)\s*[#№]?(\d+(?:\s*(?:,|и\b|and\b)\s*[#№]?\d+)+)", answer, re.I)
-    if not ids:
-        if slot:
-            die("a single decision cannot be split with --consent-slot", where=where, code=3)
-        return ""
-    order = str(params.get("order_id", ""))
-    if order not in re.findall(r"\d+", ids[1]) or (slot and slot != order):
-        die("consent slot must identify the actual approved order", where=where, code=3)
-    return order
+def _consent_unit(decision_json: str) -> Dict[str, Any]:
+    """Only distinctions established by the owner can split one event into rights."""
+    decision = json.loads(decision_json)
+    basis = decision["basis"]
+    if basis["kind"] == "bid":
+        # A single order may occur alone, in a list or in the confirmed question.
+        return {"kind": "bid", "order_id": int(decision["params"]["order_id"])}
+    if basis["kind"] == "application":
+        return {"kind": "application", "recipient": basis["recipient"].casefold()}
+    return basis
+
+
+def _validate_consent_slot(slot: str, decision_json: str, *, where: str) -> None:
+    if not slot.strip():
+        return
+    decision = json.loads(decision_json) if decision_json else {}
+    ids = decision.get("basis", {}).get("order_ids", [])
+    if len(set(ids)) < 2 or slot.strip() != str(decision["params"]["order_id"]):
+        die("consent slot must identify an order in the confirmed list", where=where, code=3)
 
 
 def _compute_consent_key(
@@ -1395,18 +1402,8 @@ def _compute_consent_key(
     session_log_ref: str,
     source_ref: str,
     answer: str,
-    project: str,
-    action: str,
-    operation: str,
-    params_obj: Dict[str, Any],
-    consent_slot: str = "",
+    decision_json: str,
 ) -> str:
-    """Stable one-off consent identity determined strictly by the owner's event and
-    the specific owner decision unit inside it (WF-17 Defect 3).
-
-    - Independent of reference channel (direct session log vs utterance vs retroactive verify vs intermediary)
-    - Independent of omitted vs explicit default parameters or agent-mutated params
-    - Two genuinely distinct owner sentences/items in one utterance remain distinct & single-use."""
     if session_log_event:
         event_id = f"event:{session_log_event}"
     elif root_origin_db and root_origin_ref:
@@ -1419,15 +1416,23 @@ def _compute_consent_key(
         event_id = f"utterance:{int(utterance_id)}"
     else:
         event_id = f"ref:{source_ref.strip()}"
-    decision_unit = _strip_terminal_dot(_normalize_verbatim(answer)).casefold()
     if len(_SENTENCE_SPLIT_RE.split(_normalize_verbatim(answer))) > 1:
         die("select one complete decision per approval from the recorded utterance", where="approval", code=3)
-    payload = {
-        "event": event_id,
-        "unit": decision_unit,
-        "slot": consent_slot.strip().casefold(),
-    }
-    return sha256_text(json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+    unit = _consent_unit(decision_json) if decision_json else _strip_terminal_dot(_normalize_verbatim(answer)).casefold()
+    return sha256_text(json.dumps({"event": event_id, "unit": unit}, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+
+
+def _check_prior_consent(conn: sqlite3.Connection, event: str, decision_json: str, *,
+                         where: str, exclude_id: int = 0) -> None:
+    # Older keys used the wording of an answer. Never reissue a used right after an upgrade.
+    if not event or not decision_json:
+        return
+    unit = _consent_unit(decision_json)
+    for aid, previous in conn.execute(
+        "SELECT id, decision_json FROM approvals WHERE session_log_event=? AND id!=?", (event, exclude_id)
+    ):
+        if not previous or _consent_unit(previous) == unit:
+            die(f"event already registered as approval:{aid}; verify the original record", where=where, code=3)
 
 
 def _compute_utterance_dedup_key(source_ref: str, full_verbatim: str) -> str:
@@ -2114,31 +2119,47 @@ def _stored_decision(conn: sqlite3.Connection, aid: int, where: str) -> Dict[str
     return decision
 
 
+def _validate_hold_project(text: str, project: str, *, where: str) -> None:
+    """An explicit project in a stop applies even if the grant came in an earlier turn."""
+    named = re.findall(
+        r"\b(проект(?:е|а|у)?|project|во?|для)\s+[«\"']?"
+        r"([a-z0-9_][a-z0-9_.-]*[a-z0-9_-]|фриланс(?:е|а)?)\b",
+        _normalize_verbatim(text).casefold(),
+    )
+    if not named:
+        return
+    # A time or channel ("в 22", "в Telegram") is not a project reference.
+    known = {"freelance", "my-job-search-state", target_repo_root().name.casefold()}
+    conn = sqlite3.connect(resolve_db_path().as_uri() + "?mode=ro", uri=True)
+    try:
+        if _has_table(conn, "approvals"):
+            known.update(r[0].casefold() for r in conn.execute("SELECT DISTINCT project FROM approvals WHERE project!=''"))
+    finally:
+        conn.close()
+    for prefix, name in named:
+        if name in ("фриланс", "фрилансе", "фриланса"):
+            name = "freelance"
+        if prefix in ("в", "во", "для") and name not in known:
+            continue
+        if name != project.casefold():
+            die("hold project differs from the project named by the owner", where=where, code=3)
+
+
 def _detect_unextracted_mixed_restriction(
     full_verbatim: str, validated_parts: Sequence[Dict[str, Any]]
 ) -> List[str]:
     """Detect restriction/prohibition clauses in a mixed owner message that were NOT
     captured in any temporary_hold part, whether or not the input grants permission."""
-    hold_ops: Set[str] = set()
-    hold_verbatims: Set[str] = set()
-    for p in validated_parts:
-        if p.get("category") == "temporary_hold":
-            hold_ops.update(str(x).strip().lower() for x in (p.get("_ops") or []))
-            hold_verbatims.add(_normalize_verbatim(str(p.get("verbatim") or "")).casefold())
-    if "all" in hold_ops:
-        return []
-    _aff, neg_clauses = _split_clauses_polarity(full_verbatim)
+    holds = [(_normalize_verbatim(p["verbatim"]).casefold(), set(p["_ops"]))
+             for p in validated_parts if p["category"] == "temporary_hold"]
+    _, neg_clauses = _split_clauses_polarity(full_verbatim)
     uncovered: List[str] = []
-    for nc in neg_clauses:
-        nc_low = _normalize_verbatim(nc).casefold()
-        if any(nc_low in hv for hv in hold_verbatims if hv) and _extract_mentioned_operations(nc) <= hold_ops:
+    for clause in neg_clauses:
+        ops = _extract_mentioned_operations(clause)
+        if not ops and not re.search(r"ничего\s+не|запрещаю|остановить\s+полностью|do\s+not\s+send|don['’]?t\s+send", clause, re.I):
             continue
-        ops = _extract_mentioned_operations(nc)
-        if ops and not ops.issubset(hold_ops):
-            uncovered.append(nc)
-        elif re.search(r"(?:ничего\s+не|запрещаю|остановить\s+полностью|do\s+not\s+send|don['’]?t\s+send)", nc, re.I):
-            if not hold_ops:
-                uncovered.append(nc)
+        if not any(clause.casefold() in text and ("all" in scope or ops <= scope) for text, scope in holds):
+            uncovered.append(clause)
     return uncovered
 
 
@@ -2184,6 +2205,12 @@ def _parse_tracked_items(
         if kind in ("obsolete", "cancelled"):
             if not item_reason:
                 die(f"--{kind}-items[{idx}] ('{item_id}') requires a non-empty 'reason'", where=where, code=2)
+        if kind == "done" and isinstance(entry, dict):
+            details = " ".join(str(entry.get(k) or "") for k in ("reason", "note", "evidence", "status"))
+            if re.search(r"\b(?:не\s+(?:отправлен\w*|подан\w*|выполнен\w*|завершен\w*|завершён\w*)|"
+                         r"(?:жду|жд[её]м|ожида\w*)\s+(?:подтверждения|разрешения|согласования)|"
+                         r"not\s+(?:sent|submitted|done|completed)|pending\s+approval)\b", details, re.I):
+                die("item explicitly marked incomplete cannot count as done", where=where, code=3)
         if kind == "obsolete":
             combined = f"{item_reason} {evidence}".strip()
             if _PENDING_DISGUISED_AS_OBSOLETE_RE.search(combined):
@@ -6426,6 +6453,8 @@ def cmd_write_claim(args: argparse.Namespace) -> None:
                             where="write-claim",
                             code=3,
                         )
+                    if verification_level != "verified":
+                        die("new rule requires its own verified source", where="write-claim", code=3)
                     _tl, teff, tcr, ttitle, _tt = _object_live_and_timestamp(conn_rel, rt)
                     rel_auth_map[rt] = _verify_owner_change_auth(
                         conn_rel,
@@ -7857,6 +7886,52 @@ def _verify_owner_change_auth(
     )
 
 
+def _recheck_approval_chain_holds(
+    conn: sqlite3.Connection,
+    auth_info: Dict[str, Any],
+    *,
+    project: str,
+    operations: Sequence[str],
+    except_local_hold_id: Optional[int],
+    where: str,
+) -> None:
+    """Fail closed if a new hold appeared after a forwarded approval was reserved.
+
+    A lift may ignore only its exact local target hold. Equal numeric IDs in an
+    upstream center are independent records and must still block the change.
+    """
+    def check_center(center: sqlite3.Connection, exempt_id: Optional[int] = None) -> None:
+        if (not _has_table(center, "holds") or not _has_table(center, "meta")
+                or not center.execute("SELECT 1 FROM meta WHERE key='holds_audit_status' AND value='verified'").fetchone()):
+            die("holds audit is not verified", where=where, code=HOLD_BLOCKED_EXIT_CODE)
+        for op in operations:
+            for hold in _active_holds(center, operation=op, project=project):
+                if hold["hold_id"] != exempt_id:
+                    die(f"blocked by active hold:{hold['hold_id']} (op={op})",
+                        where=where, code=HOLD_BLOCKED_EXIT_CODE)
+
+    check_center(conn, except_local_hold_id)
+    if not auth_info.get("origin_db"):
+        return
+    if auth_info["mode"] == "origin":
+        paths = [auth_info["origin_db"]]
+    else:
+        hops = _collect_upstream_approval_chain(
+            resolve_db_path(), auth_info["origin_db"], auth_info["origin_ref"], where=where)
+        if not hops:
+            die("missing upstream approval reservation", where=where, code=3)
+        paths = [db for db, _ in hops]
+    for db in paths:
+        try:
+            upstream = sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)
+            try:
+                check_center(upstream)
+            finally:
+                upstream.close()
+        except sqlite3.Error:
+            die("cannot recheck active holds in upstream center", where=where, code=3)
+
+
 def _consume_auth_approval_in_tx(
     conn: sqlite3.Connection, auth_info: Dict[str, Any], *, note: str, ts: int, by: str
 ) -> None:
@@ -7989,6 +8064,9 @@ def cmd_write_policy(args: argparse.Namespace) -> None:
                 intent="change_directive",
                 where="write-policy",
             )
+            if retirement_auth["basis"]["kind"] != "replace" or validated["verification_level"] != "verified":
+                die("replacement requires both a replacement decision and a verified source for the new rule",
+                    where="write-policy", code=3)
     finally:
         conn_pre.close()
 
@@ -8665,12 +8743,10 @@ def cmd_verify_session_log(args: argparse.Namespace) -> None:
                 session_log_ref=sver["session_log_ref"],
                 source_ref=str(a_sref or ""),
                 answer=str(a_ans or ""),
-                project=str(a_proj or ""),
-                action=str(a_act),
-                operation=str(a_op or ""),
-                params_obj=params_norm,
-                consent_slot=_validate_consent_slot("", str(a_ans), params_norm, where="verify-session-log"),
+                decision_json=sem["decision_json"],
             )
+            _check_prior_consent(conn, sver["session_log_event"], sem["decision_json"],
+                                 exclude_id=aid, where="verify-session-log")
             dup = conn.execute(
                 "SELECT id, status FROM approvals WHERE consent_key = ? AND id != ?",
                 (new_ck, aid),
@@ -10132,6 +10208,9 @@ def cmd_set_hold(args: argparse.Namespace) -> None:
         session_log_ref = sver["session_log_ref"]
 
     project = (args.project or target_repo_root().name).strip()
+    _validate_hold_project(verbatim, project, where="set-hold")
+    if args.verify_origin and ver.get("origin_project") and ver["origin_project"].casefold() != project.casefold():
+        die("hold project differs from its origin", where="set-hold", code=3)
     release_cond = (args.release_condition or "explicit_owner_release").strip()
     if getattr(args, "dry_run", False):
         json.dump(
@@ -10677,6 +10756,15 @@ def cmd_lift_hold(args: argparse.Namespace) -> None:
         )
 
     if getattr(args, "dry_run", False):
+        if auth_info is not None:
+            _recheck_approval_chain_holds(
+                conn,
+                auth_info,
+                project=str(h_proj or ""),
+                operations=effective_lifted_ops,
+                except_local_hold_id=hid,
+                where="lift-hold",
+            )
         json.dump(
             {
                 "ok": True,
@@ -10699,6 +10787,14 @@ def cmd_lift_hold(args: argparse.Namespace) -> None:
     try:
         conn.execute("BEGIN IMMEDIATE")
         if auth_info is not None:
+            _recheck_approval_chain_holds(
+                conn,
+                auth_info,
+                project=str(h_proj or ""),
+                operations=effective_lifted_ops,
+                except_local_hold_id=hid,
+                where="lift-hold",
+            )
             _consume_auth_approval_in_tx(
                 conn,
                 auth_info,
@@ -10820,7 +10916,6 @@ def cmd_create_approval(args: argparse.Namespace) -> None:
     origin_id_raw = getattr(args, "origin_id", None)
     utterance_id = getattr(args, "utterance_id", None)
     source_ref = (getattr(args, "source_ref", "") or "").strip()
-    consent_slot = _validate_consent_slot(getattr(args, "consent_slot", "") or "", answer, params_obj, where="create-approval")
     verify_session_log_path = (getattr(args, "verify_session_log", "") or "").strip()
     if not (source_ref or (origin_db and origin_id_raw is not None) or utterance_id is not None or verify_session_log_path):
         die(
@@ -10990,6 +11085,7 @@ def cmd_create_approval(args: argparse.Namespace) -> None:
         question_verified = bool(sem["question_verified"])
         decision_json = sem["decision_json"]
 
+    _validate_consent_slot(args.consent_slot, decision_json, where="create-approval")
     consent_key = ver["origin_consent_key"] if args.verify_origin else _compute_consent_key(
         root_origin_db=root_origin_db,
         root_origin_ref=root_origin_ref,
@@ -11000,11 +11096,7 @@ def cmd_create_approval(args: argparse.Namespace) -> None:
         session_log_ref=session_log_ref,
         source_ref=source_ref,
         answer=answer,
-        project=project,
-        action=action,
-        operation=operation,
-        params_obj=params_obj,
-        consent_slot=consent_slot,
+        decision_json=decision_json,
     )
 
     conn = connect(resolve_db_path(), need_vec=False)
@@ -11034,6 +11126,7 @@ def cmd_create_approval(args: argparse.Namespace) -> None:
                     where="create-approval",
                     code=3,
                 )
+        _check_prior_consent(conn, session_log_event, decision_json, where="create-approval")
         dup_ck = conn.execute(
             "SELECT id, status FROM approvals WHERE consent_key=?",
             (consent_key,),
@@ -11966,8 +12059,12 @@ def _compute_mixed_parts_digest(validated_parts: Sequence[Dict[str, Any]], defau
         else:
             sig = _mixed_part_signature(pcat, p["verbatim"])
         # A replay may not silently substitute new terms for an existing decision.
-        terms = {k: p[k] for k in ("question", "_params", "_slot", "max_amount", "currency",
+        terms = {k: p[k] for k in ("question", "_params", "max_amount", "currency",
                                       "valid_until", "items_total") if k in p}
+        if pcat == "one_off_approval":
+            # Preserve the previous mixed-message digest across upgrades.
+            listed = _owner_decision(p["verbatim"]).get("order_ids", [])
+            terms["_slot"] = str(p["_params"]["order_id"]) if len(listed) > 1 else ""
         sigs.append([*sig, json.dumps(terms, sort_keys=True, ensure_ascii=False)])
     sigs.sort()
     return sha256_text(json.dumps(sigs, ensure_ascii=False, separators=(",", ":")))
@@ -12048,6 +12145,7 @@ def cmd_record_order(args: argparse.Namespace) -> None:
                 if norm_part["_priority"] not in ("low", "normal", "high", "critical"):
                     die(f"parts[{idx}].priority invalid: {norm_part['_priority']!r}", where="record-order", code=2)
             elif pcat == "temporary_hold":
+                _validate_hold_project(pverb, str(part.get("project") or default_proj).strip(), where="record-order")
                 norm_part["_ops"] = _validate_operations(str(part.get("operations") or "all"), allow_multiple=True, where="record-order")
                 if not str(part.get("reason") or part.get("title") or "").strip():
                     die(f"parts[{idx}] (temporary_hold) requires 'reason' or 'title'", where="record-order", code=2)
@@ -12074,7 +12172,6 @@ def cmd_record_order(args: argparse.Namespace) -> None:
                     norm_part["_params"] = _normalize_approval_params(str(part["action"]), raw_p)
                 else:
                     die(f"parts[{idx}].params must be a JSON object", where="record-order", code=2)
-                norm_part["_slot"] = _validate_consent_slot(str(part.get("consent_slot") or ""), pverb, norm_part["_params"], where="record-order")
             validated_parts.append(norm_part)
 
         def fragments(text: str) -> List[str]:
@@ -12144,8 +12241,9 @@ def cmd_record_order(args: argparse.Namespace) -> None:
             owner_event_at = sver["msg_ts"]
             prev_assistant_text = sver["prev_assistant_text"]
 
-        # Validate semantics of every one_off_approval part against its single verbatim fragment!
-        for idx, p in enumerate(validated_parts):
+        distinct_parts = []
+        seen_units = set()
+        for p in validated_parts:
             if p["category"] == "one_off_approval":
                 pproj = str(p.get("project") or default_proj).strip()
                 companion_hold_ops = [op for h in validated_parts if h["category"] == "temporary_hold"
@@ -12165,8 +12263,16 @@ def cmd_record_order(args: argparse.Namespace) -> None:
                     companion_hold_ops=companion_hold_ops,
                     where="record-order",
                 )
+                _validate_consent_slot(str(p.get("consent_slot") or ""), sem["decision_json"], where="record-order")
+                if sem["decision_json"]:
+                    unit = json.dumps(_consent_unit(sem["decision_json"]), sort_keys=True)
+                    if unit in seen_units:
+                        continue  # The original utterance retains both phrasings.
+                    seen_units.add(unit)
                 p["_question_verified"] = bool(sem["question_verified"])
                 p["_decision_json"] = sem["decision_json"] if verification_level == "verified" else ""
+            distinct_parts.append(p)
+        validated_parts = distinct_parts
 
         if args.dry_run:
             json.dump(
@@ -12616,7 +12722,7 @@ def cmd_record_order(args: argparse.Namespace) -> None:
                         pans = pverb  # Single verbatim source of truth (Defect 4)
                         pop = p["_op"]
                         pparams = p["_params"]
-                        pslot = p.get("_slot", "")
+                        _check_prior_consent(conn, session_log_event, p["_decision_json"], where="record-order")
                         ckey = _compute_consent_key(
                             origin_db=origin_db,
                             origin_ref=origin_ref_canon,
@@ -12625,11 +12731,7 @@ def cmd_record_order(args: argparse.Namespace) -> None:
                             session_log_ref=session_log_ref,
                             source_ref=source_ref,
                             answer=pans,
-                            project=pproj,
-                            action=pact,
-                            operation=pop,
-                            params_obj=pparams,
-                            consent_slot=pslot,
+                            decision_json=p["_decision_json"],
                         )
                         acur = conn.execute(
                             """

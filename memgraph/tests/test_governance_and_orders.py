@@ -985,12 +985,31 @@ class GovernanceAndOrdersTests(EndToEndLifecycleTests):
             "--question", f"Заменить правило #{pol_new}?", "--answer", reply,
             "--params", json.dumps({"target_id": pol_new}), "--verify-session-log", self._owner_log(reply),
         )
+        new_text = "Новые слова владельца по отправке."
+        replacement = ["write-policy", "--actor", "owner", "--permanence-reason", "Новое правило",
+                       "--name", "Новое правило", "--scope", "memory", "--source-file", "owner", "--text", new_text,
+                       "--retires", str(pol_new), "--retirement-reason", "Замена", "--no-embed"]
+        _, denied = self._run_cli_with_exit(*replacement, "--approval-id", str(consent["approval_id"]))
+        self.assertEqual(denied, 3)  # Replacement approval alone cannot supply the missing rule text.
+        cancel = f"Отмени правило № {pol_new}."
+        cancellation = self._run_cli(
+            "create-approval", "--actor", "owner", "--action", "retire_policy",
+            "--question", f"Отменить правило #{pol_new}?", "--answer", cancel,
+            "--params", json.dumps({"target_id": pol_new}), "--verify-session-log", self._owner_log(cancel),
+        )
+        rule_log = self._owner_log(new_text)
+        _, denied = self._run_cli_with_exit(*replacement, "--approval-id", str(cancellation["approval_id"]),
+                                           "--verify-session-log", rule_log)
+        self.assertEqual(denied, 3)  # Even real text does not turn cancellation into replacement.
+        self.assertEqual(self.db.execute("SELECT status FROM approvals WHERE id=?",
+                                         (cancellation["approval_id"],)).fetchone()[0], "available")
+        self.assertIn(pol_new, self._run_cli("directives", "--format", "json")["ids"])
         pol_replace = self._run_cli(
             "write-policy",
             "--actor", "owner", "--permanence-reason", "Обновлённое правило владельца",
             "--name", "Новое правило отправки", "--scope", "orchestration",
             "--source-file", "owner:2026-12-27", "--effective-from", str(self.now + 20),
-            "--text", "Новые слова владельца по отправке.",
+            "--text", new_text, "--verify-session-log", rule_log,
             "--retires", str(pol_new), "--retirement-reason", "Заменено владельцем 2026-12-27",
             "--approval-id", str(consent["approval_id"]),
         )
@@ -2445,6 +2464,158 @@ class GovernanceAndOrdersTests(EndToEndLifecycleTests):
             self.assertEqual((rc,[a["status"] for a in states["approvals"]]),(0,["consumed"]))
         self.assertNotEqual(local(*reserve)[1],0)
 
+    def test_m2_rechecks_new_holds_at_every_forwarded_lift_center(self) -> None:
+        for stop_at in ("none", "before", "root", "intermediary"):
+            with self.subTest(stop_at=stop_at):
+                root, root_db = self._make_separate_db()
+                intermediary, intermediary_db = self._make_separate_db()
+                project, project_db = self._make_separate_db()
+
+                def call(repo: Path, db: Path, *args: str):
+                    return self._run_in_repo(repo, db, *args)
+
+                hold, rc = call(
+                    project, project_db,
+                    "set-hold", "--actor", "owner", "--project", "freelance",
+                    "--operations", "search", "--reason", "Пауза",
+                    "--verbatim", "Останови поиск во freelance.",
+                )
+                self.assertEqual(rc, 0)
+                answer = "Возобнови только поиск во freelance."
+                params = json.dumps({"project": "freelance", "operations": ["search"], "hold_id": hold["hold_id"]})
+                approval = [
+                    "create-approval", "--actor", "owner", "--project", "freelance",
+                    "--action", "lift_hold", "--question", "Возобновить поиск во freelance?",
+                    "--answer", answer, "--params", params,
+                ]
+                root_approval, rc = call(
+                    root, root_db, *approval, "--verify-session-log", self._owner_log(answer)
+                )
+                self.assertEqual(rc, 0)
+                middle_approval, rc = call(
+                    intermediary, intermediary_db, *approval,
+                    "--origin-db", str(root_db), "--origin-id", f"approval:{root_approval['approval_id']}",
+                    "--verify-origin",
+                )
+                self.assertEqual(rc, 0)
+                project_approval, rc = call(
+                    project, project_db, *approval,
+                    "--origin-db", str(intermediary_db),
+                    "--origin-id", f"approval:{middle_approval['approval_id']}", "--verify-origin",
+                )
+                self.assertEqual(rc, 0)
+
+                def add_stop(repo: Path, db: Path) -> None:
+                    _, stop_rc = call(
+                        repo, db,
+                        "set-hold", "--actor", "owner", "--project", "freelance",
+                        "--operations", "search", "--reason", "Новая пауза",
+                        "--verbatim", "Останови поиск во freelance.",
+                    )
+                    self.assertEqual(stop_rc, 0)
+
+                if stop_at == "before":
+                    add_stop(root, root_db)
+                reserved, rc = call(
+                    project, project_db,
+                    "reserve-approval", "--id", str(project_approval["approval_id"]), "--by", "worker",
+                    "--params", params,
+                )
+                if stop_at == "before":
+                    self.assertEqual(rc, 10)
+                    self.assertEqual(
+                        [call(repo, db, "list-approvals", "--all")[0]["approvals"][0]["status"]
+                         for repo, db in ((root, root_db), (intermediary, intermediary_db), (project, project_db))],
+                        ["available", "available", "available"],
+                    )
+                    continue
+                self.assertEqual(rc, 0)
+                if stop_at == "root":
+                    add_stop(root, root_db)
+                elif stop_at == "intermediary":
+                    add_stop(intermediary, intermediary_db)
+
+                lift_args = (
+                    "lift-hold", "--actor", "owner", "--id", str(hold["hold_id"]),
+                    "--approval-id", str(project_approval["approval_id"]),
+                    "--approval-token", reserved["reservation_token"], "--operations", "search",
+                    "--reason", "Разрешено", "--verbatim", answer,
+                )
+                if stop_at == "root":
+                    self.assertEqual(call(project, project_db, *lift_args, "--dry-run")[1], 10)
+                _, lift_rc = call(project, project_db, *lift_args)
+                self.assertEqual(lift_rc, 0 if stop_at == "none" else 10)
+                self.assertEqual(
+                    call(project, project_db, "check-hold", "--project", "freelance", "--operation", "search")[1],
+                    0 if stop_at == "none" else 10,
+                )
+                self.assertEqual(
+                    [call(repo, db, "list-approvals", "--all")[0]["approvals"][0]["status"]
+                     for repo, db in ((root, root_db), (intermediary, intermediary_db), (project, project_db))],
+                    ["consumed", "consumed", "consumed"] if stop_at == "none" else ["reserved", "reserved", "reserved"],
+                )
+
+    def test_m6_origin_hold_sync_rechecks_new_root_hold(self) -> None:
+        for new_root_hold in (False, True):
+            with self.subTest(new_root_hold=new_root_hold):
+                root, root_db = self._make_separate_db()
+                project, project_db = self._make_separate_db()
+                pause = "Останови поиск во freelance."
+                root_hold, rc = self._run_in_repo(
+                    root, root_db,
+                    "set-hold", "--actor", "owner", "--project", "freelance", "--operations", "search",
+                    "--reason", "Пауза", "--verbatim", pause,
+                    "--verify-session-log", self._owner_log(pause),
+                )
+                self.assertEqual(rc, 0)
+                mirrored, rc = self._run_in_repo(
+                    project, project_db,
+                    "set-hold", "--actor", "owner", "--project", "freelance", "--operations", "search",
+                    "--reason", "Пауза", "--verbatim", pause,
+                    "--origin-db", str(root_db), "--origin-id", f"hold:{root_hold['hold_id']}", "--verify-origin",
+                )
+                self.assertEqual(rc, 0)
+                answer = "Возобнови только поиск во freelance."
+                release, rc = self._run_in_repo(
+                    root, root_db,
+                    "create-approval", "--actor", "owner", "--project", "freelance", "--action", "lift_hold",
+                    "--question", "Возобновить поиск во freelance?", "--answer", answer,
+                    "--params", json.dumps({"hold_id": root_hold["hold_id"], "project": "freelance", "operations": ["search"]}),
+                    "--verify-session-log", self._owner_log(answer),
+                )
+                self.assertEqual(rc, 0)
+                _, rc = self._run_in_repo(
+                    root, root_db,
+                    "lift-hold", "--actor", "owner", "--id", str(root_hold["hold_id"]),
+                    "--approval-id", str(release["approval_id"]), "--operations", "search",
+                    "--reason", "Разрешено", "--verbatim", answer,
+                )
+                self.assertEqual(rc, 0)
+                if new_root_hold:
+                    _, rc = self._run_in_repo(
+                        root, root_db,
+                        "set-hold", "--actor", "owner", "--project", "freelance", "--operations", "search",
+                        "--reason", "Новая пауза", "--verbatim", pause,
+                    )
+                    self.assertEqual(rc, 0)
+                sync_args = (
+                    "lift-hold", "--actor", "owner", "--id", str(mirrored["hold_id"]),
+                    "--operations", "search", "--reason", "Синхронизация", "--verbatim", answer,
+                    "--origin-db", str(root_db), "--origin-id", f"hold:{root_hold['hold_id']}", "--verify-origin",
+                )
+                self.assertEqual(
+                    self._run_in_repo(project, project_db, *sync_args, "--dry-run")[1],
+                    10 if new_root_hold else 0,
+                )
+                _, rc = self._run_in_repo(project, project_db, *sync_args)
+                self.assertEqual(rc, 10 if new_root_hold else 0)
+                self.assertEqual(
+                    self._run_in_repo(
+                        project, project_db, "check-hold", "--project", "freelance", "--operation", "search"
+                    )[1],
+                    10 if new_root_hold else 0,
+                )
+
     def test_rereview_defect2_cross_db_utterance_declared_multihop_and_reconcile(self) -> None:
         center_repo, center_db = self._make_separate_db()
         mid_repo, mid_db = self._make_separate_db()
@@ -3048,6 +3219,59 @@ class GovernanceAndOrdersTests(EndToEndLifecycleTests):
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM owner_utterances WHERE parse_status='parsed_complete'").fetchone()[0], 0)
         self.assertEqual(self._run_cli_with_exit(*argv, json.dumps([task, stop]))[1], 0)
         self.assertEqual(self._run_cli_with_exit("check-hold", "--project", "freelance", "--operation", "send")[1], 10)
+
+    def test_repeated_dispatch_has_one_right_and_confirmed_list_has_one_per_order(self):
+        parts = [dict(category="one_off_approval", project="freelance", action="send_bid", operation="send",
+                      question="Отправить заявку 45?", params={"order_id": 45}, verbatim=phrase)
+                 for phrase in ("Заявку 45 одобряю.", "Отправь заявку 45.")]
+        msg = " ".join(p["verbatim"] for p in parts)
+        args = ["record-order", "--category", "mixed", "--actor", "owner", "--source-ref", "fixture",
+                "--verbatim", msg, "--parts-json", json.dumps(parts), "--verify-session-log", self._owner_log(msg),
+                "--no-embed"]
+        one = self._run_cli(*args)
+        self.assertEqual(len(one["parts"]), 1)
+        self.assertTrue(self._run_cli(*args)["already_recorded"])
+        self.assertEqual(self.db.execute("SELECT full_verbatim FROM owner_utterances").fetchone()[0], msg)
+        q = "Отправить заказы 45 и 46?"
+        log = self._owner_log("Да", prev_question=q)
+        for n, action, rc in [(45,"send_bid",0), (46,"send_bid",0), (45,"send_proposal",3), (47,"send_bid",3)]:
+            _, code = self._run_cli_with_exit(
+                "create-approval", "--actor", "owner", "--project", "freelance", "--action", action,
+                "--operation", "send", "--params", json.dumps({"order_id":n}), "--question", q,
+                "--answer", "Да", "--verify-session-log", log)
+            self.assertEqual(code, rc, n)
+
+    def test_later_hold_must_match_the_named_project(self):
+        ans = "Отправь заявку 45."
+        grant = self._run_cli("create-approval", "--actor", "owner", "--project", "freelance", "--action",
+                              "send_bid", "--operation", "send", "--question", "Отправить заявку 45?",
+                              "--answer", ans, "--verify-session-log", self._owner_log(ans))
+        task = dict(category="operational_order", verbatim="Проверь остаток Connects.")
+        stop = dict(category="temporary_hold", verbatim="Во freelance пока ничего не отправляй.",
+                    operations="send", project="my-job-search-state", reason="Стоп")
+        msg = task["verbatim"] + " " + stop["verbatim"]
+        args = ["record-order", "--category", "mixed", "--actor", "owner", "--source-ref", "fixture",
+                "--verbatim", msg, "--verify-session-log", self._owner_log(msg), "--no-embed", "--parts-json"]
+        self.assertEqual(self._run_cli_with_exit(*args, json.dumps([task, stop]))[1], 3)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM owner_utterances").fetchone()[0], 0)
+        stop["project"] = "freelance"
+        self._run_cli(*args, json.dumps([task, stop]))
+        self.assertEqual(self._run_cli_with_exit("reserve-approval", "--id", str(grant["approval_id"]),
+                         "--by", "test", "--params", '{"order_id":45}')[1], 10)
+        self.assertEqual(self._run_cli_with_exit("check-hold", "--project", "my-job-search-state",
+                                                 "--operation", "send")[1], 0)
+
+    def test_unsent_items_cannot_clear_the_remainder(self):
+        oid = str(self._run_cli("open-order", "--actor", "owner", "--title", "Подать 7 откликов",
+                  "--verbatim", "Подай 7 откликов.", "--items-total", "7", "--source-ref", "test",
+                  "--no-embed")["object_id"])
+        done = [{"id": "1", "note": "Отправлен. Жду ответа работодателя."}]
+        self._run_cli("order-status", "--id", oid, "--done-items", json.dumps(done))
+        pending = [{"id": str(i), "reason": "Отклик не отправлен. Жду подтверждения."} for i in range(2, 8)]
+        for args in [("order-status",), ("close-order", "--status", "done", "--outcome", "Готово")]:
+            _, rc = self._run_cli_with_exit(*args, "--id", oid, "--done-items", json.dumps(done + pending))
+            self.assertEqual(rc, 3)
+            self.assertEqual(self._run_cli("order-status", "--id", oid)["orders"][0]["items_remaining"], 6)
 
     def test_wf17_open_or_contradictory_status_is_not_a_closure(self):
         for reason, evidence in [("Вакансия не закрыта, работодатель рассматривает кандидатов", ""),

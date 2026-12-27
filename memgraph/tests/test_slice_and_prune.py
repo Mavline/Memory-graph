@@ -915,11 +915,14 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
                         "create-approval", "--actor", "owner", "--action", "retire_policy",
                         "--question", f"Заменить правило #{old}?", "--answer", answer,
                         "--params", json.dumps({"target_id":old}), "--verify-session-log", str(log))
-            new = self._run_cli(
-                "write-policy", "--name", "этапы", "--retires", str(old),
-                "--approval-id", str(app["approval_id"]),
-                "--retirement-reason", "владелец заменил правило", *text,
-            )
+                    with log.open("a", encoding="utf-8") as stream:
+                        stream.write("\n" + json.dumps({"type":"USER_INPUT", "source":"USER_EXPLICIT",
+                            "cwd":str(self.repo), "content":"запись"}) + "\n")
+                    new = self._run_cli(
+                        "write-policy", "--name", "этапы", "--retires", str(old),
+                        "--approval-id", str(app["approval_id"]), "--verify-session-log", str(log),
+                        "--retirement-reason", "владелец заменил правило", *text,
+                    )
         self.assertEqual(new["retired"], "каждый шаг")
         self.assertEqual([(h["policy_name"], h["status"]) for h in self._run_cli("policy", "запись")["hits"]],
                          [("этапы", "active"), ("каждый шаг", "superseded")])

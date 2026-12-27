@@ -134,7 +134,11 @@ approvals(id PK, source_object_id?, project, action, operation, params_json JSON
 The empty default of `decision_json` preserves previous rows as evidence only.
 A bound decision stores the source basis and normalized project, action, operation,
 params, max_amount, currency and valid_until. The original event and consent key
-are copied unchanged when forwarding an approval.
+are copied unchanged when forwarding an approval. The key identifies the owner
+event and the parsed decision for a specific object. For a list of bids the
+verified order ID selects the object, including when the list came from the
+confirmed question. The wording and caller-supplied slot do not create rights.
+Prior keys are retained and checked against the recorded event on replay.
 
 ## Indexing surface (read surface)
 
