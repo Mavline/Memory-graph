@@ -738,7 +738,10 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
 
     def test_a_retracted_edge_written_again_holds_again(self) -> None:
         old = self._claim("rule", "Старое правило", 5)
-        new = self._claim("rule", f"Новое правило взамен #{old}", 1)
+        rule_text = f"Новое правило взамен #{old}"
+        new = self._claim("rule", rule_text, 1)
+        MEMGRAPH._record_provenance(self.db, new, actor="owner", verbatim_text=rule_text,
+                                    verification_level="verified", verified_at=self.now)
         edge = ("--source", str(new), "--relation", "supersedes", "--target", str(old))
         log_dir = tempfile.TemporaryDirectory()
         self.addCleanup(log_dir.cleanup)

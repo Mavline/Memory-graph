@@ -274,8 +274,14 @@ _INFO_REQUEST_OPENING_RE = re.compile(
     r"на\s+ч[её]м\s+остановил|show\b|remind\b|tell\s+me\b|explain\b|what\b|when\b|why\b|where\b|who\b|how\b)",
     re.I,
 )
+_FULL_PROJECT_STOP_RE = re.compile(
+    r"(?:^|[.!?;]\s*)(?:(?:я\s+сказал\s+)?проект\s+[\w.-]+\s+остановить\s+полностью|"
+    r"(?:во?\s+(?:проекте\s+)?(?:[a-z0-9_.-]+|фрилансе)\s+)?ничего\s+не\s+дела(?:й|ть))"
+    r"(?=\s*(?:[.!;]|$|,\s*поиск\s+в\s+том\s+числе))", re.I,
+)
 _CLAUSE_NEGATION_RE = re.compile(
     r"(?:^\s*(?:нет|неа|не\s+надо|не\s+нужно|нельзя|запрещаю|стоп|no|nope|don['’]?t|do\s+not|never|stop)\b|"
+    r"\bне\s+(?:ищи|искать|готовь|готовить|подготов)|\bостанови(?:ть)?\s+(?:поиск|подготовку|отправку)\b|"
     r"\bничего\s+не\b|\bне\s+(?:открыва|откро|закрыва|закро|отправля|отправ|возобновля|возобнов|"
     r"снима|сним|меня|трога|удаля|запуска|запуст|покупа|куп|трат|оплач|депло|публик|выклад|"
     r"отмен|замен|убир|удал|восстан|отзыва|перевод|перевед|переклассифицир|дела|выполня|подава|пода|работ)|"
@@ -1520,11 +1526,14 @@ def _strip_antigravity_user_request(raw_content: str) -> str:
     return s.strip()
 
 
-def _extract_session_log_turns(log_path: Path) -> List[Tuple[int, Optional[int], str, str]]:
+def _extract_session_log_turns(
+    log_path: Path, *, mirror_lines: Optional[Dict[int, int]] = None,
+) -> List[Tuple[int, Optional[int], str, str]]:
     """Extract chronological turns (line_no, epoch_ts_or_None, role['owner'|'assistant'], text)
     from real Claude, Codex, or Antigravity JSONL transcripts.
     Ignores system/meta rows and any forwarded 'Мегаоркестратор, не владелец' messages."""
     turns: List[Tuple[int, Optional[int], str, str]] = []
+    previous_type = ""
     with log_path.open("r", encoding="utf-8", errors="replace") as fh:
         for line_no, raw_line in enumerate(fh, start=1):
             line = raw_line.strip()
@@ -1604,6 +1613,8 @@ def _extract_session_log_turns(log_path: Path) -> List[Tuple[int, Optional[int],
             elif otype == "event_msg" and isinstance(obj.get("payload"), dict):
                 pl = obj["payload"]
                 ptype = pl.get("type")
+                if ptype in ("task_started", "task_complete", "turn_aborted"):
+                    previous_type = ""
                 if ptype == "user_message" and isinstance(pl.get("message"), str):
                     role = "owner"
                     text = pl["message"]
@@ -1635,6 +1646,17 @@ def _extract_session_log_turns(log_path: Path) -> List[Tuple[int, Optional[int],
                     continue
                 if low.startswith(("<context_summary>", "<environment_context>", "<instructions>", "# agents.md")):
                     continue
+            # Codex can represent one message as both an event and a response item.
+            # The event and response are written independently and can have
+            # different timestamps. Pair once within a turn, never across a new task.
+            if (turns and ts is not None and turns[-1][1] is not None
+                    and {previous_type, otype} == {"event_msg", "response_item"}
+                    and turns[-1][2:] == (role, stripped)):
+                if mirror_lines is not None:
+                    mirror_lines[turns[-1][0]] = line_no
+                previous_type = ""
+                continue
+            previous_type = otype
             turns.append((line_no, ts, role, stripped))
     return turns
 
@@ -1670,7 +1692,8 @@ def _verify_session_log(
     if not exp_norm:
         die("session log verification failed: expected verbatim text is empty", where=where, code=2)
 
-    turns = _extract_session_log_turns(resolved)
+    mirror_lines: Dict[int, int] = {}
+    turns = _extract_session_log_turns(resolved, mirror_lines=mirror_lines)
     matched_any_older = False
     matched_missing_ts = False
     local_center = _session_log_center_db(resolved) == resolve_db_path()
@@ -1694,6 +1717,25 @@ def _verify_session_log(
             if require_timestamp and msg_ts is None:
                 matched_missing_ts = True
                 continue
+            if local_center and line_no in mirror_lines:
+                # Before pairing, verification selected the last line. Preserve a
+                # previously recorded event so an upgrade cannot reissue its rights.
+                alias = f"log:{path_tag}:L{mirror_lines[line_no]}"
+                center = connect(resolve_db_path(), need_vec=False)
+                try:
+                    recorded = set()
+                    for table in ("approvals", "owner_utterances"):
+                        if "session_log_event" in _table_columns(center, table):
+                            recorded.update(r[0] for r in center.execute(
+                                f"SELECT DISTINCT session_log_event FROM {table} WHERE session_log_event IN (?, ?)",
+                                (f"log:{path_tag}:L{line_no}", alias),
+                            ))
+                    if len(recorded) > 1:
+                        die("both representations already registered, reconcile before use", where=where, code=3)
+                    if alias in recorded:
+                        line_no = mirror_lines[line_no]
+                finally:
+                    center.close()
             # Collect immediately preceding assistant turn(s) before this owner message
             prev_assistant_parts: List[str] = []
             for j in range(idx - 1, -1, -1):
@@ -1775,7 +1817,7 @@ def _split_clauses_polarity(text: str) -> Tuple[List[str], List[str]]:
         c = part.strip()
         if not c:
             continue
-        if _CLAUSE_NEGATION_RE.search(c):
+        if _CLAUSE_NEGATION_RE.search(c) or _FULL_PROJECT_STOP_RE.search(c):
             neg.append(c)
         else:
             aff.append(c)
@@ -2059,6 +2101,8 @@ def _validate_owner_authorization_semantics(
                 if field == "role" and not actual and not params.get("model"):
                     continue
                 require(actual == basis[field], f"window {field} differs from decision")
+        if kind == "window_launch" and "effort" not in basis:
+            require("effort" not in params, "window effort absent from decision")
         if params.get("project_path"):
             require(Path(params["project_path"]).name.casefold() == project.casefold(), "different project directory")
         if kind == "window_close":
@@ -2119,13 +2163,12 @@ def _stored_decision(conn: sqlite3.Connection, aid: int, where: str) -> Dict[str
     return decision
 
 
-def _validate_hold_project(text: str, project: str, *, where: str) -> None:
-    """An explicit project in a stop applies even if the grant came in an earlier turn."""
+def _named_hold_projects(text: str, project: str) -> Set[str]:
     text = _normalize_verbatim(text).casefold()
     identifier = r"([a-z0-9_][a-z0-9_.-]*[a-z0-9_-]|фриланс[еау]?)\b"
     words = set(re.findall(r"\b" + identifier, text))
     if not words:
-        return
+        return set()
     # A project with existing rights or restrictions can occur anywhere in the
     # stop. An unfamiliar verb must not redirect that stop to a different project.
     known = {"freelance", "my-job-search-state", target_repo_root().name.casefold(),
@@ -2156,11 +2199,51 @@ def _validate_hold_project(text: str, project: str, *, where: str) -> None:
         ):
             continue
         named.add(name)
+    return named
+
+
+def _validate_hold_project(text: str, project: str, *, where: str, full_message: str = "") -> None:
+    # A stop can refer back to the project in the preceding instruction.
+    # An explicit project in the stop itself takes precedence across projects.
+    named = _named_hold_projects(text, project)
+    if not named and full_message and full_message != text:
+        named = _named_hold_projects(full_message, project)
     for name in named:
         if name in ("фриланс", "фрилансе", "фриланса", "фрилансу"):
             name = "freelance"
         if name != project.casefold():
             die("hold project differs from the project named by the owner", where=where, code=3)
+
+
+def _validate_hold_expiry(text: str, until: Optional[int], *, where: str) -> None:
+    if until is None:
+        return
+    if type(until) is not int or until <= now_utc() or until >= 2**63:
+        die("a new hold must be active when recorded", where=where, code=3)
+    # An estimated completion time cannot stand in for a balance check
+    # or owner decision. Preserve explicit deadlines in the CLI date formats.
+    normalized = _normalize_verbatim(text).casefold()
+    if re.search(r"\bдо\s+(?:момента\s+)?(?:моего\s+)?(?:проверки|решения|пополнения)\b", normalized):
+        die("a conditional hold cannot expire on a timer", where=where, code=3)
+    deadline = re.search(r"\b(?:до|until)\s+(\d{4}-\d{2}-\d{2}|\d{9,})\b", normalized)
+    if deadline:
+        try:
+            if parse_effective_from(deadline[1]) == until:
+                return
+        except argparse.ArgumentTypeError:
+            pass
+        die("hold deadline differs from the owner's stated deadline", where=where, code=3)
+    die("unconfirmed expiration: omit the timer or provide the exact owner deadline", where=where, code=3)
+
+
+def _validate_hold_origin(origin: Dict[str, Any], project: str, ops: Sequence[str],
+                          until: Optional[int], *, where: str) -> None:
+    if origin.get("origin_project") and origin["origin_project"].casefold() != project.casefold():
+        die("hold project differs from its origin", where=where, code=3)
+    if origin.get("origin_type") == "hold" and (
+        set(origin["origin_operations"]) != set(ops) or origin["origin_valid_until"] != until
+    ):
+        die("hold operations or deadline differ from the source hold", where=where, code=3)
 
 
 def _detect_unextracted_mixed_restriction(
@@ -2173,7 +2256,15 @@ def _detect_unextracted_mixed_restriction(
     _, neg_clauses = _split_clauses_polarity(full_verbatim)
     uncovered: List[str] = []
     for clause in neg_clauses:
-        ops = _extract_mentioned_operations(clause)
+        # A balance/top-up checkpoint does not itself prohibit spending.
+        restricted = re.sub(r"\bдо\s+(?:пополнения|проверки(?:\s+остатка)?)\s+connects\b", "", clause, flags=re.I)
+        # Project identifiers such as my-job-search-state do not prohibit search.
+        restricted = re.sub(r"\b(?:во?|для|по|проекте)\s+[a-z0-9_]+(?:-[a-z0-9_]+)+\b", "", restricted, flags=re.I)
+        # Only strip the object of "не отправляй", preserving "не готовь и не отправляй".
+        restricted = re.sub(r"\b(не\s+(?:отправ|подава)\w*)\s+(?:уже\s+)?"
+                            r"(?:подготовленн\w*\s+черновик\w*|подготовленн\w*|черновик\w*)\b",
+                            r"\1", restricted, flags=re.I)
+        ops = {"all"} if _FULL_PROJECT_STOP_RE.search(clause) else _extract_mentioned_operations(restricted)
         if not ops and not re.search(r"ничего\s+не|запрещаю|остановить\s+полностью|do\s+not\s+send|don['’]?t\s+send", clause, re.I):
             continue
         if not any(clause.casefold() in text and ("all" in scope or ops <= scope) for text, scope in holds):
@@ -2223,8 +2314,16 @@ def _parse_tracked_items(
         if kind in ("obsolete", "cancelled"):
             if not item_reason:
                 die(f"--{kind}-items[{idx}] ('{item_id}') requires a non-empty 'reason'", where=where, code=2)
+        if kind in ("done", "obsolete") and isinstance(entry, dict):
+            # Keep explicit workflow state separate from "sent, awaiting a reply".
+            status = re.sub(r"[-_\s]+", " ", str(entry.get("status") or "").strip().casefold())
+            if status in {"pending", "in progress", "pending approval", "awaiting approval",
+                          "awaiting confirmation", "waiting for approval", "blocked", "incomplete",
+                          "not sent", "not submitted", "not done", "not completed", "unsent",
+                          "failed", "error"} or (kind == "done" and status in {"cancelled", "canceled"}):
+                die(f"an incomplete item status cannot count as {kind}", where=where, code=3)
         if kind == "done" and isinstance(entry, dict):
-            details = " ".join(str(entry.get(k) or "") for k in ("reason", "note", "evidence", "status"))
+            details = " ".join(str(entry.get(k) or "") for k in ("reason", "note", "evidence", "evidence_ref", "status"))
             if re.search(r"\b(?:не\s+(?:отправлен\w*|подан\w*|выполнен\w*|завершен\w*|завершён\w*)|"
                          r"(?:жду|жд[её]м|ожида\w*)\s+(?:подтверждения|разрешения|согласования)|"
                          r"not\s+(?:sent|submitted|done|completed)|pending\s+approval)\b", details, re.I):
@@ -2449,6 +2548,7 @@ def _verify_record_in_conn(
                 "origin_id": None,
                 "origin_ref": canonical_ref,
                 "origin_type": "hold_lifted",
+                "release_approval_id": h_approval_id,
                 "origin_actor": str(h_actor),
                 "origin_status": "lifted",
                 "origin_ts": origin_ts,
@@ -2472,6 +2572,7 @@ def _verify_record_in_conn(
                         "origin_id": None,
                         "origin_ref": canonical_ref,
                         "origin_type": "hold_partial_lift",
+                        "release_approval_id": pl["approval_id"],
                         "origin_actor": str(h_actor),
                         "origin_status": "active",
                         "origin_ts": pl_ts,
@@ -2512,6 +2613,7 @@ def _verify_record_in_conn(
             "origin_ts": origin_ts,
             "origin_project": str(h_proj or ""),
             "origin_operations": json.loads(h_ops_json or '["all"]'),
+            "origin_valid_until": h_until,
             "origin_verification_level": str(h_vlevel or "declared"),
             "origin_texts": [str(h_verb or "")],
         }
@@ -3498,27 +3600,17 @@ def add_relation(
                     where="authority",
                     code=3,
                 )
-            # M4 unified target-specificity & authorization check across ALL callers
-            # (write-claim --relation supersedes, write-relation, write-policy):
-            # an unrelated newer owner policy/claim:rule CANNOT supersede another owner directive
-            # without an explicit policy retirement link or verified targeted authorization!
-            retires_match = conn.execute(
-                """
-                SELECT 1 FROM policies sp JOIN policies tp ON sp.retires_policy_id = tp.id
-                WHERE sp.object_id = ? AND tp.object_id = ?
-                """,
-                (int(source_id), int(target_id)),
-            ).fetchone() is not None
-            if not retires_match and not auth_verified:
-                die(
-                    f"authority violation: #{source_id} cannot {relation} owner-authority record "
-                    f"#{target_id} ('{tgt_title}') without explicit policy --retires or verified targeted "
-                    "owner authorization (--approval-id / --verify-session-log / --verify-origin)",
-                    where="authority",
-                    code=3,
-                )
+            # A historical retires_policy_id is evidence of a previous change,
+            # never a reusable authorization to apply or reactivate an edge.
+            if not auth_verified:
+                die("changing an owner directive requires a fresh scoped approval", where="authority", code=3)
+            if not _has_table(conn, "record_provenance") or not conn.execute(
+                "SELECT 1 FROM record_provenance WHERE object_id=? AND actor='owner' "
+                "AND verification_level='verified'", (source_id,),
+            ).fetchone():
+                die("new rule requires its own verified source", where="authority", code=3)
     ts = now_utc()
-    conn.execute(
+    changed = conn.execute(
         """
         INSERT INTO relations
             (source_object_id, relation, target_object_id, confidence,
@@ -3531,6 +3623,8 @@ def add_relation(
         """,
         (source_id, relation, target_id, confidence, evidence_chunk_id, ts),
     )
+    if auth_verified and changed.rowcount != 1:
+        die("owner relation is already active", where="authority", code=3)
 
 
 # ---------------------------------------------------------------------------
@@ -7639,6 +7733,30 @@ def cmd_write_review(args: argparse.Namespace) -> None:
     sys.stdout.write("\n")
 
 
+def _check_directive_event_order(
+    conn: sqlite3.Connection, basis: Dict[str, Any], event_at: int, *, where: str,
+) -> None:
+    """A delayed approval cannot reverse a later owner decision on the same directive."""
+    if basis.get("kind") not in ("replace", "invalidate", "restore", "reclassify"):
+        return
+    # Compare seconds from verified owner events, not registration or execution times.
+    # Use the decision's target even when the original params used target_ids.
+    rows = conn.execute(
+        """
+        SELECT project FROM approvals
+        WHERE status='consumed' AND verification_level='verified' AND owner_event_at>?
+          AND CASE WHEN json_valid(decision_json) THEN
+              json_extract(decision_json, '$.basis.target_id')=?
+              AND json_extract(decision_json, '$.basis.kind') IN ('replace','invalidate','restore','reclassify')
+          END
+        """,
+        (event_at, basis["target_id"]),
+    )
+    project = target_repo_root().name.casefold()
+    if any(row[0].casefold() == project for row in rows):
+        die("a later owner decision has already changed this directive", where=where, code=3)
+
+
 def _verify_owner_change_auth(
     conn: sqlite3.Connection,
     *,
@@ -7811,6 +7929,7 @@ def _verify_owner_change_auth(
                         code=3,
                     )
         decision = _stored_decision(conn, int(approval_id), where)
+        _check_directive_event_order(conn, decision["basis"], eff_event_ts, where=where)
         if intent != "lift_hold" and str(a_proj).casefold() != target_repo_root().name.casefold():
             die("different project from approved record", where=where, code=3)
         if intent == "lift_hold":
@@ -7868,6 +7987,7 @@ def _verify_owner_change_auth(
             die("requested operations exceed the origin release", where=where, code=3)
         return {
             "mode": "origin",
+            "release_approval_id": ver["release_approval_id"],
             "origin_db": ver["origin_db"],
             "origin_id": ver["origin_id"],
             "origin_ref": ver["origin_ref"],
@@ -7931,19 +8051,40 @@ def _recheck_approval_chain_holds(
     check_center(conn, except_local_hold_id)
     if not auth_info.get("origin_db"):
         return
+    # A mirrored release has a hold:N origin. Follow the consumed approval
+    # that actually released it, including every forwarding center.
+    ref = auth_info["origin_ref"]
     if auth_info["mode"] == "origin":
-        paths = [auth_info["origin_db"]]
-    else:
-        hops = _collect_upstream_approval_chain(
-            resolve_db_path(), auth_info["origin_db"], auth_info["origin_ref"], where=where)
-        if not hops:
-            die("missing upstream approval reservation", where=where, code=3)
-        paths = [db for db, _ in hops]
-    for db in paths:
+        ref = f"approval:{auth_info['release_approval_id']}"
+    hops = _collect_upstream_approval_chain(
+        resolve_db_path(), auth_info["origin_db"], ref, where=where)
+    if not hops:
+        die("missing upstream approval chain", where=where, code=3)
+    def release_identity(center: sqlite3.Connection, aid: int, status: str) -> tuple:
+        decision = _stored_decision(center, aid, where)
+        row = center.execute(
+            "SELECT question_text, owner_answer_verbatim, session_log_event, consent_key "
+            "FROM approvals WHERE id=? AND verification_level='verified' "
+            "AND status=? AND reconciliation_required=0", (aid, status)
+        ).fetchone()
+        allowed = decision["params"].get("operations", [])
+        if (not row or decision["project"].casefold() != project.casefold()
+                or decision["action"] not in ("lift_hold", "resume_project")
+                or ("all" not in allowed and not set(operations).issubset(allowed))):
+            die("unconfirmed release at approval center", where=where, code=3)
+        return (decision, *row)
+
+    mirrored = auth_info["mode"] == "origin"
+    expected = None if mirrored else release_identity(conn, auth_info["approval_id"], "reserved")
+    for db, upstream_id in hops:
         try:
             upstream = sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)
             try:
                 check_center(upstream)
+                identity = release_identity(upstream, upstream_id, "consumed" if mirrored else "reserved")
+                if expected is not None and identity != expected:
+                    die("release differs from approval at another center", where=where, code=3)
+                expected = identity
             finally:
                 upstream.close()
         except sqlite3.Error:
@@ -7956,6 +8097,8 @@ def _consume_auth_approval_in_tx(
     """Atomically consume an approval used to authorize a governance mutation."""
     if auth_info.get("mode") != "approval":
         return
+    # A later owner decision may have committed since the initial check.
+    _check_directive_event_order(conn, auth_info["basis"], auth_info["owner_event_at"], where=by)
     aid = int(auth_info["approval_id"])
     if auth_info["approval_status"] == "available":
         tok = secrets.token_hex(12)
@@ -8051,7 +8194,7 @@ def cmd_write_policy(args: argparse.Namespace) -> None:
                     where="write-policy",
                     code=2,
                 )
-            if old[2] not in ("active", "locked"):
+            if old[2] not in ("active", "locked") or not _object_live_and_timestamp(conn_pre, int(args.retires))[0]:
                 die(
                     f"--retires: policy #{args.retires} is not active (status={old[2]})",
                     where="write-policy",
@@ -8166,10 +8309,12 @@ def cmd_write_policy(args: argparse.Namespace) -> None:
                     conn, retirement_auth, note=f"retired policy #{args.retires} via #{obj_id}", ts=ts, by="write-policy"
                 )
             conn.execute(
-                "UPDATE policies SET status='superseded', retired_at=?, retirement_reason=? WHERE id=?",
+                # A locked policy remains locked under the active replacement edge.
+                "UPDATE policies SET status=CASE WHEN status='locked' THEN status ELSE 'superseded' END, "
+                "retired_at=?, retirement_reason=? WHERE id=?",
                 (ts, args.retirement_reason.strip(), old[0]),
             )
-            add_relation(conn, obj_id, "supersedes", int(args.retires))
+            add_relation(conn, obj_id, "supersedes", int(args.retires), auth_verified=retirement_auth is not None)
         materialize(
             conn,
             obj_id,
@@ -8242,35 +8387,24 @@ def cmd_write_relation(args: argparse.Namespace) -> None:
                 where="write-relation",
                 code=3,
             )
-        # M4 unified authorization: an unrelated newer owner policy/rule CANNOT supersede
-        # another owner directive based on bare text mention; require explicit policy --retires
-        # or verified targeted owner authorization (--approval-id / --verify-session-log / --verify-origin).
-        retires_match = conn.execute(
-            """
-            SELECT 1 FROM policies sp JOIN policies tp ON sp.retires_policy_id = tp.id
-            WHERE sp.object_id = ? AND tp.object_id = ?
-            """,
-            (source_id, target_id),
-        ).fetchone() is not None
-        if not retires_match:
-            auth_info = _verify_owner_change_auth(
-                conn,
-                target_oid=target_id,
-                target_title=tgt_title,
-                target_min_ts=max(tgt_eff, tgt_created),
-                allowed_approval_actions=("supersede_directive" if args.relation == "supersedes" else "invalidate_directive",),
-                approval_id=getattr(args, "approval_id", None),
-                approval_token=(getattr(args, "approval_token", "") or ""),
-                auth_id=getattr(args, "auth_id", None),
-                auth_verbatim=(getattr(args, "auth_verbatim", "") or ("\n".join(src_texts) if src_texts else "")),
-                origin_db=(getattr(args, "origin_db", "") or ""),
-                origin_id=getattr(args, "origin_id", None),
-                verify_origin=bool(getattr(args, "verify_origin", False)),
-                verify_session_log=(getattr(args, "verify_session_log", "") or ""),
-                require_target_mention=True,
-                intent="change_directive",
-                where="write-relation",
-            )
+        auth_info = _verify_owner_change_auth(
+            conn,
+            target_oid=target_id,
+            target_title=tgt_title,
+            target_min_ts=max(tgt_eff, tgt_created),
+            allowed_approval_actions=("supersede_directive" if args.relation == "supersedes" else "invalidate_directive",),
+            approval_id=getattr(args, "approval_id", None),
+            approval_token=(getattr(args, "approval_token", "") or ""),
+            auth_id=getattr(args, "auth_id", None),
+            auth_verbatim=(getattr(args, "auth_verbatim", "") or ("\n".join(src_texts) if src_texts else "")),
+            origin_db=(getattr(args, "origin_db", "") or ""),
+            origin_id=getattr(args, "origin_id", None),
+            verify_origin=bool(getattr(args, "verify_origin", False)),
+            verify_session_log=(getattr(args, "verify_session_log", "") or ""),
+            require_target_mention=True,
+            intent="change_directive",
+            where="write-relation",
+        )
     ts = now_utc()
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -8356,6 +8490,20 @@ def cmd_retract_relation(args: argparse.Namespace) -> None:
             """,
             (ts, source_id, args.relation, target_id),
         )
+        if auth_info is not None and cur.rowcount != 1:
+            die("no active owner relation to restore", where="retract-relation", code=3)
+        if auth_info is not None and args.relation == "supersedes":
+            # Only write-policy --retires also changed the target's own status.
+            # Ordinary edges, reclassifications and independent holds stay untouched.
+            conn.execute(
+                """
+                UPDATE policies SET status=CASE WHEN status='locked' THEN status ELSE 'active' END,
+                                    retired_at=NULL, updated_at=?
+                WHERE object_id=? AND status IN ('superseded','locked')
+                  AND id=(SELECT retires_policy_id FROM policies WHERE object_id=?)
+                """,
+                (ts, target_id, source_id),
+            )
         conn.execute("COMMIT")
     except BaseException:
         conn.rollback()
@@ -10038,6 +10186,10 @@ def cmd_close_order(args: argparse.Namespace) -> None:
     if canc_auth and canc_auth["basis"].get("kind") == "cancel_order_items":
         if final_canc - cur.get("items_cancelled", 0) != canc_auth["basis"]["count"]:
             die("cancellation count differs from owner decision", where="close-order", code=3)
+        # A decision about N items cannot close an entire order with other items outstanding.
+        if total is None or final_done + final_obs + final_canc != total:
+            die("item cancellation does not cover the whole order; use order-status to keep the rest open",
+                where="close-order", code=3)
     obs_reason = (getattr(args, "obsolete_reason", None) or "").strip() or cur.get("obsolete_reason", "")
     if not obs_reason and final_obs_items:
         obs_reason = "; ".join(f"{x['id']}: {x['reason']}" for x in final_obs_items)
@@ -10227,8 +10379,16 @@ def cmd_set_hold(args: argparse.Namespace) -> None:
 
     project = (args.project or target_repo_root().name).strip()
     _validate_hold_project(verbatim, project, where="set-hold")
-    if args.verify_origin and ver.get("origin_project") and ver["origin_project"].casefold() != project.casefold():
-        die("hold project differs from its origin", where="set-hold", code=3)
+    _validate_hold_expiry(verbatim, args.valid_until, where="set-hold")
+    if args.verify_origin:
+        _validate_hold_origin(ver, project, ops, args.valid_until, where="set-hold")
+    if not (args.verify_origin and ver.get("origin_type") == "hold"):
+        # A whole-project stop also covers operations omitted by the caller.
+        if _FULL_PROJECT_STOP_RE.search(verbatim):
+            ops = ["all"]
+        part = {"category": "temporary_hold", "verbatim": verbatim, "_ops": ops}
+        if _detect_unextracted_mixed_restriction(verbatim, [part]):
+            die("hold omits a prohibited operation", where="set-hold", code=3)
     release_cond = (args.release_condition or "explicit_owner_release").strip()
     if getattr(args, "dry_run", False):
         json.dump(
@@ -10418,6 +10578,8 @@ def cmd_promote_legacy_hold(args: argparse.Namespace) -> None:
         )
 
     project = (args.project or target_repo_root().name).strip()
+    _validate_hold_project(verbatim, project, where="promote-legacy-hold")
+    _validate_hold_expiry(verbatim, args.valid_until, where="promote-legacy-hold")
     existing_hold = conn.execute(
         "SELECT id, project, operations_json, verification_level, origin_ref FROM holds "
         "WHERE source_object_id = ? AND status = 'active'",
@@ -10472,11 +10634,17 @@ def cmd_promote_legacy_hold(args: argparse.Namespace) -> None:
             allow_legacy_claim=bool(getattr(args, "allow_legacy_claim", False)),
             where="promote-legacy-hold",
         )
-        verification_level = "verified"
-        verified_at = ts
+        _validate_hold_origin(ver, project, ops, args.valid_until, where="promote-legacy-hold")
+        if ver.get("origin_verification_level") != "declared":
+            verification_level = "verified"
+            verified_at = ts
         origin_db = ver["origin_db"]
         origin_id_int = ver["origin_id"]
         origin_ref_canon = ver["origin_ref"]
+    if not (args.verify_origin and ver.get("origin_type") == "hold"):
+        part = {"category": "temporary_hold", "verbatim": verbatim, "_ops": ops}
+        if _detect_unextracted_mixed_restriction(verbatim, [part]):
+            die("hold omits a prohibited operation", where="promote-legacy-hold", code=3)
 
     release_cond = (args.release_condition or "explicit_owner_release").strip()
     source_ref_val = (args.source_ref or f"legacy-{otype}:#{source_oid}").strip()
@@ -12163,7 +12331,9 @@ def cmd_record_order(args: argparse.Namespace) -> None:
                 if norm_part["_priority"] not in ("low", "normal", "high", "critical"):
                     die(f"parts[{idx}].priority invalid: {norm_part['_priority']!r}", where="record-order", code=2)
             elif pcat == "temporary_hold":
-                _validate_hold_project(pverb, str(part.get("project") or default_proj).strip(), where="record-order")
+                _validate_hold_project(pverb, str(part.get("project") or default_proj).strip(),
+                                       where="record-order", full_message=full_verbatim)
+                _validate_hold_expiry(pverb, part.get("valid_until"), where="record-order")
                 norm_part["_ops"] = _validate_operations(str(part.get("operations") or "all"), allow_multiple=True, where="record-order")
                 if not str(part.get("reason") or part.get("title") or "").strip():
                     die(f"parts[{idx}] (temporary_hold) requires 'reason' or 'title'", where="record-order", code=2)
@@ -12235,6 +12405,12 @@ def cmd_record_order(args: argparse.Namespace) -> None:
                 allow_legacy_claim=bool(getattr(args, "allow_legacy_claim", False)),
                 where="record-order",
             )
+            if ver.get("origin_type") == "hold":
+                if len(validated_parts) != 1 or validated_parts[0]["category"] != "temporary_hold":
+                    die("mirror the verified hold as one restriction", where="record-order", code=3)
+                hold = validated_parts[0]
+                _validate_hold_origin(ver, str(hold.get("project") or default_proj).strip(), hold["_ops"],
+                                      hold.get("valid_until"), where="record-order")
             orig_vl = str(ver.get("origin_verification_level") or "declared")
             if orig_vl != "declared":
                 verification_level = "verified"
