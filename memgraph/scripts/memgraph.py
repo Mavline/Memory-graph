@@ -69,6 +69,7 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import datetime
 import hashlib
 import io
 import json
@@ -117,7 +118,7 @@ PRUNE_PROCESS_DAYS = 30
 ARCHIVED_SPEC_ROLE = "task_spec_archived"
 GITHUB_FILE_LIMIT = 100 * 1024 * 1024
 
-GOVERNANCE_SCHEMA_VERSION = "2"
+GOVERNANCE_SCHEMA_VERSION = "3"
 GOVERNANCE_TABLES = (
     "owner_utterances",
     "record_provenance",
@@ -138,44 +139,102 @@ VALID_HOLD_OPERATIONS = (
     "window_close",
     "autonomous_run",
 )
+CONCRETE_HOLD_OPERATIONS = tuple(op for op in VALID_HOLD_OPERATIONS if op != "all")
 GOVERNANCE_EXTRA_COLUMNS: Dict[str, Sequence[Tuple[str, str]]] = {
+    "owner_utterances": (
+        ("dedup_key", "TEXT NOT NULL DEFAULT ''"),
+        ("session_log_ref", "TEXT NOT NULL DEFAULT ''"),
+    ),
     "record_provenance": (
         ("origin_ref", "TEXT NOT NULL DEFAULT ''"),
+        ("session_log_ref", "TEXT NOT NULL DEFAULT ''"),
         ("utterance_id", "INTEGER REFERENCES owner_utterances(id) ON DELETE SET NULL"),
     ),
     "task_meta": (
         ("items_cancelled", "INTEGER NOT NULL DEFAULT 0"),
+        ("done_items_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("obsolete_items_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("cancelled_items_json", "TEXT NOT NULL DEFAULT '[]'"),
         ("obsolete_reason", "TEXT NOT NULL DEFAULT ''"),
         ("cancelled_reason", "TEXT NOT NULL DEFAULT ''"),
     ),
     "holds": (
         ("origin_ref", "TEXT NOT NULL DEFAULT ''"),
+        ("session_log_ref", "TEXT NOT NULL DEFAULT ''"),
         ("utterance_id", "INTEGER REFERENCES owner_utterances(id) ON DELETE SET NULL"),
         ("lifted_origin_db", "TEXT NOT NULL DEFAULT ''"),
         ("lifted_origin_ref", "TEXT NOT NULL DEFAULT ''"),
         ("lifted_by_approval_id", "INTEGER"),
+        ("partial_lifts_json", "TEXT NOT NULL DEFAULT '[]'"),
     ),
     "approvals": (
         ("operation", "TEXT NOT NULL DEFAULT ''"),
+        ("consent_key", "TEXT NOT NULL DEFAULT ''"),
         ("origin_ref", "TEXT NOT NULL DEFAULT ''"),
+        ("session_log_ref", "TEXT NOT NULL DEFAULT ''"),
         ("utterance_id", "INTEGER REFERENCES owner_utterances(id) ON DELETE SET NULL"),
+        ("execution_claimed_at", "INTEGER"),
+        ("execution_claimed_by", "TEXT NOT NULL DEFAULT ''"),
     ),
 }
 GOVERNANCE_EXTRA_INDEXES: Sequence[str] = (
     "CREATE INDEX IF NOT EXISTS idx_utterances_origin ON owner_utterances(origin_db, origin_ref) WHERE origin_db != '' AND origin_ref != ''",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_utterances_dedup ON owner_utterances(dedup_key) WHERE dedup_key != ''",
     "CREATE INDEX IF NOT EXISTS idx_provenance_origin_ref ON record_provenance(origin_db, origin_ref) WHERE origin_db != '' AND origin_ref != ''",
     "CREATE INDEX IF NOT EXISTS idx_provenance_utterance ON record_provenance(utterance_id) WHERE utterance_id IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS idx_holds_origin_ref ON holds(origin_db, origin_ref) WHERE origin_db != '' AND origin_ref != ''",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_approvals_unique_origin ON approvals(origin_db, origin_ref) WHERE origin_db != '' AND origin_ref != ''",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_approvals_unique_source ON approvals(source_object_id) WHERE source_object_id IS NOT NULL",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_approvals_unique_consent_key ON approvals(consent_key) WHERE consent_key != ''",
 )
 HOLD_BLOCKED_EXIT_CODE = 10
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-ZА-ЯЁ«\"(])|\n+")
 _GUILLEMET_RE = re.compile(r"«([^«»]+)»")
 _LEGACY_OWNER_QUOTE_HEADER_RE = re.compile(
-    r"(?:владелец|павел|owner).{0,180}(?:дословно|verbatim)",
+    r"(?:владелец|владельц[а-яё]+|павел|павл[а-яё]+|owner).{0,240}(?:дословно|verbatim)",
     re.I | re.S,
 )
+_AGENT_COMMENTARY_CUT_RE = re.compile(
+    r"(?:^|\n|\s)(?:"
+    r"применение,\s*решения\s+мегаоркестратора|"
+    r"не\s+слова\s+(?:павла|владельца)|"
+    r"толкование\s+агента|"
+    r"справка\s+агента|"
+    r"комментарий\s+агента|"
+    r"задача\s+оперативного\s+управления\s*:|"
+    r"исполнение\s*:|"
+    r"команду\s+на\s+.{0,40}давал\s+мегаоркестратор"
+    r")",
+    re.I,
+)
+_SELF_CORRECTION_RE = re.compile(
+    r"(?:допустил\s+ошибк|я\s+ошибся|ошибся|поправка\b|имел\s+в\s+виду|исправляю|"
+    r"\bне\s+в\s+\d+\b|\bвместо\s+\d+\b|отозвал|отменяю\s+прежн|i\s+made\s+a\s+mistake|correction\s*:)",
+    re.I,
+)
+_STOP_OR_REFUSAL_RE = re.compile(
+    r"(?:не\s+возобновля|не\s+снима[йть]|не\s+трога[йть]|не\s+запуска[йть]|"
+    r"ничего\s+не\s+дела|остановить\s+полностью|проект\s+стоит|запрещаю|"
+    r"почему\s+что-то\s+происходит|do\s+not\s+resume|do\s+not\s+lift|keep\s+stopped)",
+    re.I,
+)
+_PROTEST_CHANGE_RE = re.compile(
+    r"(?:зачем\s+ты\s+меняе|не\s+трога[йть]|не\s+меня[йть]|не\s+удаля[йть]|"
+    r"не\s+закрыва[йть]|не\s+отменя[йть]|оставь\s+как\s+есть|кто\s+разрешил|"
+    r"кто\s+давал\s+такую\s+команду|запрещаю|do\s+not\s+change|don't\s+touch)",
+    re.I,
+)
+_PENDING_DISGUISED_AS_OBSOLETE_RE = re.compile(
+    r"(?:ожидаем|жд[её]м|в\s+ожидании|ожидает\s+ответ|пока\s+не|в\s+работе|"
+    r"не\s+отправлен|не\s+подан|отложено|на\s+паузе|pending|waiting|in\s+progress|deferred|to\s+do)",
+    re.I,
+)
+_LEGACY_HOLD_SCAN_RE = re.compile(
+    r"(?:остановить\s+полностью|ничего\s+не\s+делать|проект\s+стоит|"
+    r"не\s+возобновлять|остановлен[ао]?\s+полностью|запрещено\s+запускать|hold|stop\s+all)",
+    re.I,
+)
+_MEGAORCH_PREFIX = "мегаоркестратор, не владелец"
 GOVERNANCE_DDL = """
 CREATE TABLE IF NOT EXISTS owner_utterances (
   id INTEGER PRIMARY KEY,
@@ -183,9 +242,11 @@ CREATE TABLE IF NOT EXISTS owner_utterances (
   source_session TEXT NOT NULL DEFAULT '',
   source_ref TEXT NOT NULL DEFAULT '',
   full_verbatim TEXT NOT NULL,
+  dedup_key TEXT NOT NULL DEFAULT '',
   delivered_by TEXT NOT NULL DEFAULT '',
   origin_db TEXT NOT NULL DEFAULT '',
   origin_ref TEXT NOT NULL DEFAULT '',
+  session_log_ref TEXT NOT NULL DEFAULT '',
   verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
     verification_level IN ('verified', 'declared', 'legacy')
   ),
@@ -196,6 +257,8 @@ CREATE TABLE IF NOT EXISTS owner_utterances (
 );
 CREATE INDEX IF NOT EXISTS idx_utterances_origin ON owner_utterances(origin_db, origin_ref)
   WHERE origin_db != '' AND origin_ref != '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_utterances_dedup ON owner_utterances(dedup_key)
+  WHERE dedup_key != '';
 
 CREATE TABLE IF NOT EXISTS record_provenance (
   object_id INTEGER PRIMARY KEY REFERENCES objects(id) ON DELETE CASCADE,
@@ -209,6 +272,7 @@ CREATE TABLE IF NOT EXISTS record_provenance (
   origin_db TEXT NOT NULL DEFAULT '',
   origin_id INTEGER,
   origin_ref TEXT NOT NULL DEFAULT '',
+  session_log_ref TEXT NOT NULL DEFAULT '',
   utterance_id INTEGER REFERENCES owner_utterances(id) ON DELETE SET NULL,
   verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
     verification_level IN ('verified', 'declared', 'legacy')
@@ -238,6 +302,12 @@ CREATE TABLE IF NOT EXISTS task_meta (
   items_done INTEGER NOT NULL DEFAULT 0,
   items_obsolete INTEGER NOT NULL DEFAULT 0,
   items_cancelled INTEGER NOT NULL DEFAULT 0,
+  done_items_json TEXT NOT NULL DEFAULT '[]'
+    CHECK (json_valid(done_items_json) AND json_type(done_items_json) = 'array'),
+  obsolete_items_json TEXT NOT NULL DEFAULT '[]'
+    CHECK (json_valid(obsolete_items_json) AND json_type(obsolete_items_json) = 'array'),
+  cancelled_items_json TEXT NOT NULL DEFAULT '[]'
+    CHECK (json_valid(cancelled_items_json) AND json_type(cancelled_items_json) = 'array'),
   obsolete_reason TEXT NOT NULL DEFAULT '',
   cancelled_reason TEXT NOT NULL DEFAULT '',
   closed_reason TEXT NOT NULL DEFAULT '',
@@ -270,6 +340,7 @@ CREATE TABLE IF NOT EXISTS holds (
   origin_db TEXT NOT NULL DEFAULT '',
   origin_id INTEGER,
   origin_ref TEXT NOT NULL DEFAULT '',
+  session_log_ref TEXT NOT NULL DEFAULT '',
   utterance_id INTEGER REFERENCES owner_utterances(id) ON DELETE SET NULL,
   verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
     verification_level IN ('verified', 'declared', 'legacy')
@@ -283,6 +354,8 @@ CREATE TABLE IF NOT EXISTS holds (
   lifted_origin_db TEXT NOT NULL DEFAULT '',
   lifted_origin_ref TEXT NOT NULL DEFAULT '',
   lifted_by_approval_id INTEGER,
+  partial_lifts_json TEXT NOT NULL DEFAULT '[]'
+    CHECK (json_valid(partial_lifts_json) AND json_type(partial_lifts_json) = 'array'),
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -300,10 +373,12 @@ CREATE TABLE IF NOT EXISTS approvals (
     CHECK (json_valid(params_json) AND json_type(params_json) = 'object'),
   question_text TEXT NOT NULL,
   owner_answer_verbatim TEXT NOT NULL,
+  consent_key TEXT NOT NULL DEFAULT '',
   source_ref TEXT NOT NULL DEFAULT '',
   origin_db TEXT NOT NULL DEFAULT '',
   origin_id INTEGER,
   origin_ref TEXT NOT NULL DEFAULT '',
+  session_log_ref TEXT NOT NULL DEFAULT '',
   utterance_id INTEGER REFERENCES owner_utterances(id) ON DELETE SET NULL,
   verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
     verification_level IN ('verified', 'declared', 'legacy')
@@ -318,6 +393,8 @@ CREATE TABLE IF NOT EXISTS approvals (
   reserved_by TEXT NOT NULL DEFAULT '',
   reserved_at INTEGER,
   reservation_token TEXT NOT NULL DEFAULT '',
+  execution_claimed_at INTEGER,
+  execution_claimed_by TEXT NOT NULL DEFAULT '',
   resolved_at INTEGER,
   resolution_note TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL,
@@ -330,6 +407,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_approvals_unique_origin
 CREATE UNIQUE INDEX IF NOT EXISTS idx_approvals_unique_source
   ON approvals(source_object_id)
   WHERE source_object_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_approvals_unique_consent_key
+  ON approvals(consent_key)
+  WHERE consent_key != '';
 """
 
 # ---------------------------------------------------------------------------
@@ -806,6 +886,7 @@ def _record_provenance(
     origin_db: str = "",
     origin_id: Optional[int] = None,
     origin_ref: str = "",
+    session_log_ref: str = "",
     utterance_id: Optional[int] = None,
     verification_level: str = "declared",
     verified_at: Optional[int] = None,
@@ -819,7 +900,52 @@ def _record_provenance(
     norm_origin_ref = origin_ref.strip()
     if not norm_origin_ref and origin_id is not None:
         norm_origin_ref = f"object:{int(origin_id)}"
-    if "origin_ref" in cols and "utterance_id" in cols:
+    if "origin_ref" in cols and "utterance_id" in cols and "session_log_ref" in cols:
+        conn.execute(
+            """
+            INSERT INTO record_provenance(
+                object_id, actor, source_session, source_ref, verbatim_text, scope,
+                permanence_reason, delivered_by, origin_db, origin_id, origin_ref,
+                session_log_ref, utterance_id, verification_level, verified_at, created_at, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(object_id) DO UPDATE SET
+                actor = excluded.actor,
+                source_session = excluded.source_session,
+                source_ref = excluded.source_ref,
+                verbatim_text = excluded.verbatim_text,
+                scope = excluded.scope,
+                permanence_reason = excluded.permanence_reason,
+                delivered_by = excluded.delivered_by,
+                origin_db = excluded.origin_db,
+                origin_id = excluded.origin_id,
+                origin_ref = excluded.origin_ref,
+                session_log_ref = excluded.session_log_ref,
+                utterance_id = excluded.utterance_id,
+                verification_level = excluded.verification_level,
+                verified_at = excluded.verified_at,
+                updated_at = excluded.updated_at
+            """,
+            (
+                object_id,
+                actor,
+                source_session,
+                source_ref,
+                verbatim_text,
+                scope,
+                permanence_reason,
+                delivered_by,
+                norm_origin_db,
+                origin_id,
+                norm_origin_ref,
+                session_log_ref.strip(),
+                utterance_id,
+                verification_level,
+                verified_at,
+                stamp,
+                stamp,
+            ),
+        )
+    elif "origin_ref" in cols and "utterance_id" in cols:
         conn.execute(
             """
             INSERT INTO record_provenance(
@@ -903,6 +1029,17 @@ def _record_provenance(
         )
 
 
+def _holds_audit_status(conn: sqlite3.Connection) -> str:
+    if not _has_table(conn, "holds"):
+        return "unmigrated"
+    row = conn.execute(
+        "SELECT value FROM meta WHERE key = 'holds_audit_status'"
+    ).fetchone()
+    if row and str(row[0]).strip():
+        return str(row[0]).strip()
+    return "verified"
+
+
 def _normalize_verbatim(text: str) -> str:
     return " ".join(str(text or "").split())
 
@@ -914,35 +1051,100 @@ def _strip_terminal_dot(text: str) -> str:
     return norm
 
 
-def _extract_complete_units(source_text: str) -> Set[str]:
-    """Return exact full text, exact «...» quoted blocks, and contiguous full-sentence spans.
+def _strip_agent_commentary(source_text: str) -> Tuple[str, bool]:
+    """Strip post-quote agent/megaorchestrator commentary blocks (M3: e.g. #546
+    'Применение, решения мегаоркестратора того же дня, не слова Павла: ...')
+    BEFORE extracting any owner quotes."""
+    raw = str(source_text or "")
+    m = _AGENT_COMMENTARY_CUT_RE.search(raw)
+    if m:
+        return raw[: m.start()].strip(), True
+    return raw.strip(), False
 
-    Arbitrary mid-sentence substrings are NEVER generated, so dropping a leading negation
-    (e.g. 'Не отправлять заявки.' -> 'отправлять заявки') or trailing condition is impossible."""
+
+def _contains_self_correction(text: str) -> bool:
+    """True when an owner message revises or retracts an earlier statement in the same record
+    (M3: e.g. #339 'в 22 ... Я допустил ошибку. Ранним вечером в 18, не в 22.')."""
+    return bool(_SELF_CORRECTION_RE.search(str(text or "")))
+
+
+def _extract_complete_units(
+    source_text: str,
+    *,
+    allow_sentence_split: bool = False,
+    allow_individual_quotes: bool = False,
+) -> Set[str]:
+    """Extract verifiable owner-only text units (M3).
+
+    - Agent commentary sections after owner quotes (e.g. 'Применение, решения мегаоркестратора,
+      не слова Павла', 'Толкование агента', 'Справка агента') are ALWAYS stripped first.
+    - When guillemet quotes «...» appear alongside wrapper/metadata text, non-quoted prose
+      outside «...» is NEVER accepted as owner verbatim.
+    - When the owner text contains an inline self-correction/retraction (e.g. #339 'в 22' ->
+      'Я допустил ошибку. Ранним вечером в 18, не в 22.'), isolated sentences or partial quotes
+      are NEVER generated: only the complete owner quote block (preserving the correction) matches.
+    - Arbitrary mid-sentence substrings are NEVER generated.
+    """
     units: Set[str] = set()
+    owner_part, had_agent_commentary = _strip_agent_commentary(source_text)
+    if not owner_part:
+        return units
+    has_correction = _contains_self_correction(owner_part)
+    quotes = [_normalize_verbatim(m.group(1)) for m in _GUILLEMET_RE.finditer(owner_part) if _normalize_verbatim(m.group(1))]
 
-    def add_unit(raw: str) -> None:
+    def add_whole(raw: str) -> None:
         norm = _normalize_verbatim(raw)
         if not norm:
             return
         units.add(norm)
         units.add(_strip_terminal_dot(norm))
+
+    def add_sentences(raw: str) -> None:
+        norm = _normalize_verbatim(raw)
+        if not norm:
+            return
+        add_whole(norm)
+        if not allow_sentence_split or has_correction:
+            return
         sents = [_normalize_verbatim(x) for x in _SENTENCE_SPLIT_RE.split(norm) if _normalize_verbatim(x)]
         n = len(sents)
         for i in range(n):
             acc = ""
             for j in range(i, n):
                 acc = f"{acc} {sents[j]}".strip() if acc else sents[j]
-                units.add(acc)
-                units.add(_strip_terminal_dot(acc))
+                add_whole(acc)
 
-    add_unit(source_text)
-    for m in _GUILLEMET_RE.finditer(source_text or ""):
-        add_unit(m.group(1))
+    if quotes:
+        # Always allow the complete owner verbatim block across all quotes in the record.
+        joined_plain = " ".join(quotes)
+        joined_quoted = " ".join(f"«{q}»" for q in quotes)
+        add_whole(joined_plain)
+        add_whole(joined_quoted)
+        # Allow the full owner section (before agent commentary) if no agent wrapper was stripped.
+        if not had_agent_commentary:
+            add_whole(owner_part)
+        # Only when there is NO inline self-correction, allow individual intact «...» quotes
+        # (and sentence spans only when explicitly requested for structured utterance splitting).
+        if not has_correction:
+            if len(quotes) == 1 or allow_individual_quotes or allow_sentence_split:
+                for q in quotes:
+                    add_sentences(q)
+    else:
+        # Plain owner text without guillemet wrapper (e.g. policy verbatim, approval answer, session log).
+        if not had_agent_commentary:
+            add_sentences(owner_part)
+        else:
+            add_whole(owner_part)
     return units
 
 
-def _verbatim_matches_source(expected: str, source_texts: Sequence[str]) -> bool:
+def _verbatim_matches_source(
+    expected: str,
+    source_texts: Sequence[str],
+    *,
+    allow_sentence_split: bool = False,
+    allow_individual_quotes: bool = False,
+) -> bool:
     exp_norm = _normalize_verbatim(expected)
     if not exp_norm:
         return False
@@ -950,17 +1152,331 @@ def _verbatim_matches_source(expected: str, source_texts: Sequence[str]) -> bool
     for src in source_texts:
         if not src:
             continue
-        units = _extract_complete_units(src)
+        units = _extract_complete_units(
+            src,
+            allow_sentence_split=allow_sentence_split,
+            allow_individual_quotes=allow_individual_quotes,
+        )
         if exp_norm in units or exp_nodot in units:
             return True
     return False
 
 
 def _is_legacy_owner_quoted_claim(statement: str) -> bool:
-    """True only for pre-governance claims explicitly quoting owner verbatim inside «...»."""
+    """True only for pre-governance records explicitly quoting owner verbatim inside «...»."""
     if not statement:
         return False
-    return bool(_LEGACY_OWNER_QUOTE_HEADER_RE.search(statement) and _GUILLEMET_RE.search(statement))
+    owner_part, _ = _strip_agent_commentary(statement)
+    return bool(_LEGACY_OWNER_QUOTE_HEADER_RE.search(owner_part) and _GUILLEMET_RE.search(owner_part))
+
+
+def _check_intent_text(text: str, *, intent: str, where: str) -> None:
+    """Reject obvious protest/refusal/repeat-stop texts when used as release/change authorization (M2/M4)."""
+    norm = _normalize_verbatim(text)
+    if not norm:
+        die("authorization text cannot be empty", where=where, code=3)
+    if intent == "lift_hold":
+        if _STOP_OR_REFUSAL_RE.search(norm):
+            die(
+                "authorization failed: text repeats a stop/refusal rather than authorizing resuming/lifting the hold",
+                where=where,
+                code=3,
+            )
+    elif intent == "change_directive":
+        if _PROTEST_CHANGE_RE.search(norm):
+            die(
+                "authorization failed: text is a protest or prohibition against modifying the directive, not consent to change it",
+                where=where,
+                code=3,
+            )
+
+
+def _compute_consent_key(
+    *,
+    origin_db: str,
+    origin_ref: str,
+    utterance_id: Optional[int],
+    session_log_ref: str,
+    source_ref: str,
+    answer: str,
+    project: str,
+    action: str,
+    operation: str,
+    params_obj: Dict[str, Any],
+    consent_slot: str = "",
+) -> str:
+    """Deterministic uniqueness key for one-off approvals (M5).
+    Prevents the same owner 'yes' from being registered twice locally, across retries,
+    or after consumption, while keeping two distinct consents in one utterance distinct."""
+    if origin_db and origin_ref:
+        msg_id = f"origin:{origin_db}|{origin_ref}"
+    elif utterance_id is not None:
+        msg_id = f"utterance:{int(utterance_id)}"
+    elif session_log_ref:
+        msg_id = f"session_log:{session_log_ref}"
+    else:
+        msg_id = f"ref:{source_ref.strip()}|ans:{_normalize_verbatim(answer)}"
+    payload = {
+        "msg": msg_id,
+        "project": project.strip().lower(),
+        "action": action.strip(),
+        "operation": operation.strip().lower(),
+        "params": params_obj,
+        "slot": consent_slot.strip(),
+    }
+    return sha256_text(json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+
+
+def _compute_utterance_dedup_key(source_ref: str, full_verbatim: str) -> str:
+    return sha256_text(f"{source_ref.strip()}\0{_normalize_verbatim(full_verbatim)}")
+
+
+def _parse_iso_timestamp(raw: Any) -> Optional[int]:
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return int(raw)
+    s = str(raw).strip()
+    if not s:
+        return None
+    try:
+        if s.isdigit():
+            return int(s)
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return int(dt.timestamp())
+    except Exception:
+        return None
+
+
+def _trusted_session_log_roots() -> List[Path]:
+    home = Path.home()
+    roots = [
+        (home / ".claude" / "projects").resolve(),
+        (home / ".codex" / "sessions").resolve(),
+        (home / ".gemini" / "antigravity-cli" / "brain").resolve(),
+    ]
+    test_root = (os.environ.get("MEMGRAPH_TEST_SESSION_LOG_ROOT") or "").strip()
+    if test_root:
+        roots.append(Path(test_root).expanduser().resolve())
+    return roots
+
+
+def _path_is_within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _extract_session_log_user_messages(log_path: Path) -> List[Tuple[int, Optional[int], str]]:
+    """Extract genuine direct owner messages (line_no, epoch_ts, text) from a Claude, Codex,
+    or Antigravity JSONL transcript. Ignores assistant/tool/system rows and any forwarded
+    'Мегаоркестратор, не владелец' messages (Owner Condition #5)."""
+    messages: List[Tuple[int, Optional[int], str]] = []
+    with log_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line_no, raw_line in enumerate(fh, start=1):
+            line = raw_line.strip()
+            if not line or not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            text = ""
+            ts = _parse_iso_timestamp(obj.get("timestamp") or obj.get("created_at"))
+            otype = str(obj.get("type") or "")
+
+            # 1. Antigravity transcript_full.jsonl
+            if otype == "USER_INPUT" and str(obj.get("source") or "") == "USER_EXPLICIT":
+                raw_c = obj.get("content")
+                if isinstance(raw_c, str):
+                    text = raw_c
+            # 2. Claude Code session .jsonl
+            elif otype == "user" and not obj.get("isMeta") and not obj.get("isSidechain"):
+                msg = obj.get("message")
+                if isinstance(msg, dict) and msg.get("role") == "user":
+                    content = msg.get("content")
+                    if isinstance(content, str):
+                        text = content
+                    elif isinstance(content, list):
+                        parts = [
+                            str(item.get("text") or "")
+                            for item in content
+                            if isinstance(item, dict) and item.get("type") == "text"
+                        ]
+                        text = "\n".join(p for p in parts if p)
+            # 3. Codex rollout-*.jsonl
+            elif otype == "event_msg" and isinstance(obj.get("payload"), dict):
+                pl = obj["payload"]
+                if pl.get("type") == "user_message" and isinstance(pl.get("message"), str):
+                    text = pl["message"]
+            elif otype == "response_item" and isinstance(obj.get("payload"), dict):
+                pl = obj["payload"]
+                if pl.get("type") == "message" and pl.get("role") == "user":
+                    content = pl.get("content")
+                    if isinstance(content, list):
+                        parts = [
+                            str(item.get("text") or "")
+                            for item in content
+                            if isinstance(item, dict) and item.get("type") in ("input_text", "text")
+                        ]
+                        text = "\n".join(p for p in parts if p)
+                    elif isinstance(content, str):
+                        text = content
+
+            stripped = text.strip()
+            if not stripped:
+                continue
+            # Ignore system wrappers and megaorchestrator-forwarded messages
+            low = stripped.casefold()
+            if low.startswith(_MEGAORCH_PREFIX):
+                continue
+            if low.startswith(("<context_summary>", "<environment_context>", "<instructions>", "# agents.md")):
+                continue
+            messages.append((line_no, ts, stripped))
+    return messages
+
+
+def _verify_session_log(
+    session_log_path: str,
+    expected_verbatim: str,
+    *,
+    strict_after_ts: Optional[int] = None,
+    allow_sentence_split: bool = False,
+    where: str = "verify-session-log",
+) -> Dict[str, Any]:
+    """Verify verbatim owner words directly against a real owner session transcript
+    in a trusted session-log directory (Owner Condition #5)."""
+    raw = (session_log_path or "").strip()
+    if not raw:
+        die("--verify-session-log requires a path to an owner session JSONL transcript", where=where, code=2)
+    resolved = Path(raw).expanduser().resolve()
+    if not resolved.is_file():
+        die(f"session log verification failed: file not found at {resolved}", where=where, code=3)
+    if not any(_path_is_within(resolved, root) for root in _trusted_session_log_roots()):
+        die(
+            f"session log verification failed: {resolved} is outside trusted session log directories "
+            "(~/.claude/projects, ~/.codex/sessions, ~/.gemini/antigravity-cli/brain)",
+            where=where,
+            code=3,
+        )
+    exp_norm = _normalize_verbatim(expected_verbatim)
+    if not exp_norm:
+        die("session log verification failed: expected verbatim text is empty", where=where, code=2)
+
+    messages = _extract_session_log_user_messages(resolved)
+    matched_any_older = False
+    for line_no, msg_ts, msg_text in reversed(messages):
+        if _verbatim_matches_source(
+            expected_verbatim,
+            [msg_text],
+            allow_sentence_split=allow_sentence_split,
+        ):
+            if strict_after_ts is not None:
+                if msg_ts is None or int(msg_ts) <= int(strict_after_ts):
+                    matched_any_older = True
+                    continue
+            return {
+                "verified": True,
+                "session_log_path": str(resolved),
+                "session_log_ref": f"session_log:{resolved.name}:L{line_no}",
+                "line_no": line_no,
+                "msg_ts": msg_ts if msg_ts is not None else now_utc(),
+                "matched_text": msg_text,
+            }
+    if matched_any_older and strict_after_ts is not None:
+        die(
+            f"session log verification failed: matching owner message in {resolved.name} is not strictly "
+            f"newer than target timestamp ({strict_after_ts})",
+            where=where,
+            code=3,
+        )
+    die(
+        f"session log verification failed: no direct owner message matching exact verbatim text found in {resolved.name} "
+        "(megaorchestrator, assistant, and tool messages are excluded)",
+        where=where,
+        code=3,
+    )
+
+
+def _parse_tracked_items(
+    raw_json: Optional[str],
+    *,
+    kind: str,
+    existing_items: Optional[List[Dict[str, str]]] = None,
+    where: str,
+) -> List[Dict[str, str]]:
+    """Parse and validate structured per-item tracking arrays (M8).
+    Each obsolete/cancelled entry MUST have a non-empty unique 'id' and non-empty 'reason'.
+    Obsolete reasons MUST describe an objective external closure, never pending/waiting work."""
+    if raw_json is None:
+        return list(existing_items or [])
+    try:
+        parsed = json.loads(raw_json)
+    except Exception as exc:
+        die(f"--{kind}-items must be valid JSON array: {exc}", where=where, code=2)
+    if not isinstance(parsed, list):
+        die(f"--{kind}-items must be a JSON array", where=where, code=2)
+    out: List[Dict[str, str]] = []
+    seen: Set[str] = set()
+    for idx, entry in enumerate(parsed):
+        if kind == "done" and isinstance(entry, str):
+            item_id = entry.strip()
+            item_reason = "completed"
+        elif isinstance(entry, dict):
+            item_id = str(entry.get("id") or "").strip()
+            item_reason = str(entry.get("reason") or entry.get("note") or "").strip()
+        else:
+            die(f"--{kind}-items[{idx}] must be an object with 'id' and 'reason'", where=where, code=2)
+        if not item_id:
+            die(f"--{kind}-items[{idx}] requires a non-empty 'id'", where=where, code=2)
+        low_id = item_id.casefold()
+        if low_id in seen:
+            die(f"duplicate item id '{item_id}' in --{kind}-items", where=where, code=2)
+        seen.add(low_id)
+        if kind in ("obsolete", "cancelled"):
+            if not item_reason:
+                die(f"--{kind}-items[{idx}] ('{item_id}') requires a non-empty 'reason'", where=where, code=2)
+        if kind == "obsolete":
+            if _PENDING_DISGUISED_AS_OBSOLETE_RE.search(item_reason):
+                die(
+                    f"invalid obsolete reason for item '{item_id}': '{item_reason}' describes pending/waiting "
+                    "work rather than an objective external closure (keep pending items open!)",
+                    where=where,
+                    code=3,
+                )
+        out.append({"id": item_id, "reason": item_reason})
+    return out
+
+
+def _validate_tracked_item_sets(
+    *,
+    done_items: List[Dict[str, str]],
+    obsolete_items: List[Dict[str, str]],
+    cancelled_items: List[Dict[str, str]],
+    where: str,
+) -> None:
+    buckets = [
+        ("done", {x["id"].casefold() for x in done_items}),
+        ("obsolete", {x["id"].casefold() for x in obsolete_items}),
+        ("cancelled", {x["id"].casefold() for x in cancelled_items}),
+    ]
+    for i in range(len(buckets)):
+        for j in range(i + 1, len(buckets)):
+            overlap = buckets[i][1] & buckets[j][1]
+            if overlap:
+                die(
+                    f"item id(s) {sorted(overlap)} appear in both {buckets[i][0]} and {buckets[j][0]} lists",
+                    where=where,
+                    code=2,
+                )
 
 
 def _text_references_target(texts: Sequence[str], target_id: int, target_title: str = "") -> bool:
@@ -1069,7 +1585,9 @@ def _verify_record_in_conn(
     expected_question: str = "",
     allow_legacy_claim: bool = False,
     require_active: bool = True,
+    allow_lifted_hold: bool = False,
     min_timestamp: Optional[int] = None,
+    strict_after_ts: Optional[int] = None,
     where: str = "verify-origin",
 ) -> Dict[str, Any]:
     """Strict read-only verification of a typed reference against a SQLite connection."""
@@ -1079,18 +1597,93 @@ def _verify_record_in_conn(
         die("origin verification failed: expected verbatim text is empty", where=where, code=3)
     now = now_utc()
 
+    def _check_freshness(origin_ts: int) -> None:
+        if strict_after_ts is not None and int(origin_ts) <= int(strict_after_ts):
+            die(
+                f"origin verification failed: {canonical_ref} (ts={origin_ts}) is not strictly newer "
+                f"than target (ts={strict_after_ts})",
+                where=where,
+                code=3,
+            )
+        if min_timestamp is not None and int(origin_ts) < int(min_timestamp):
+            die(
+                f"origin verification failed: {canonical_ref} (ts={origin_ts}) is older than target (ts={min_timestamp})",
+                where=where,
+                code=3,
+            )
+
     if kind == "hold":
         if not _has_table(oconn, "holds"):
             die(f"origin verification failed: holds table missing in {origin_label}", where=where, code=3)
+        hcols = _table_columns(oconn, "holds")
+        pl_expr = "partial_lifts_json" if "partial_lifts_json" in hcols else "'[]'"
         row = oconn.execute(
-            "SELECT project, operations_json, reason, verbatim_text, status, actor, valid_until, started_at "
+            f"SELECT project, operations_json, reason, verbatim_text, status, actor, valid_until, "
+            f"started_at, lifted_at, lifted_verbatim, verification_level, {pl_expr} "
             "FROM holds WHERE id = ?",
             (num_id,),
         ).fetchone()
         if not row:
             die(f"origin verification failed: {canonical_ref} not found in {origin_label}", where=where, code=3)
-        h_proj, h_ops_json, _h_reason, h_verb, h_status, h_actor, h_until, h_started = row
+        (
+            h_proj, h_ops_json, _h_reason, h_verb, h_status, h_actor, h_until,
+            h_started, h_lifted_at, h_lifted_verb, h_vlevel, h_pl_json,
+        ) = row
         eff_status = "expired" if (str(h_status) == "active" and h_until is not None and int(h_until) <= now) else str(h_status)
+        if allow_lifted_hold and eff_status == "lifted":
+            if expected_actor == "owner" and str(h_actor) != "owner":
+                die(
+                    f"origin verification failed: {canonical_ref} in {origin_label} has actor={h_actor}, not owner",
+                    where=where,
+                    code=3,
+                )
+            if not _verbatim_matches_source(expected_verbatim, [str(h_lifted_verb or "")]):
+                die(
+                    f"origin verification failed: claimed lift verbatim does not match lifted_verbatim of "
+                    f"{canonical_ref} in {origin_label}",
+                    where=where,
+                    code=3,
+                )
+            origin_ts = int(h_lifted_at or 0)
+            _check_freshness(origin_ts)
+            return {
+                "verified": True,
+                "origin_db": origin_label,
+                "origin_id": None,
+                "origin_ref": canonical_ref,
+                "origin_type": "hold_lifted",
+                "origin_actor": str(h_actor),
+                "origin_status": "lifted",
+                "origin_ts": origin_ts,
+                "origin_project": str(h_proj or ""),
+                "origin_operations": json.loads(h_ops_json or '["all"]'),
+                "origin_verification_level": str(h_vlevel or "declared"),
+                "origin_texts": [str(h_lifted_verb or "")],
+            }
+        if allow_lifted_hold and eff_status == "active":
+            # Support verified partial lift recorded on origin hold
+            try:
+                plifts = json.loads(h_pl_json or "[]")
+            except Exception:
+                plifts = []
+            for pl in reversed(plifts):
+                if isinstance(pl, dict) and _verbatim_matches_source(expected_verbatim, [str(pl.get("verbatim") or "")]):
+                    pl_ts = int(pl.get("lifted_at") or 0)
+                    _check_freshness(pl_ts)
+                    return {
+                        "verified": True,
+                        "origin_db": origin_label,
+                        "origin_id": None,
+                        "origin_ref": canonical_ref,
+                        "origin_type": "hold_partial_lift",
+                        "origin_actor": str(h_actor),
+                        "origin_status": "active",
+                        "origin_ts": pl_ts,
+                        "origin_project": str(h_proj or ""),
+                        "origin_operations": list(pl.get("lifted_operations") or []),
+                        "origin_verification_level": str(h_vlevel or "declared"),
+                        "origin_texts": [str(pl.get("verbatim") or "")],
+                    }
         if require_active and eff_status != "active":
             die(
                 f"origin verification failed: {canonical_ref} in {origin_label} is not active (status={eff_status})",
@@ -1105,18 +1698,13 @@ def _verify_record_in_conn(
             )
         if not _verbatim_matches_source(expected_verbatim, [str(h_verb or "")]):
             die(
-                f"origin verification failed: claimed verbatim does not match exact/complete sentence of "
+                f"origin verification failed: claimed verbatim does not match exact/complete owner text of "
                 f"{canonical_ref} in {origin_label}",
                 where=where,
                 code=3,
             )
         origin_ts = int(h_started or 0)
-        if min_timestamp is not None and origin_ts < int(min_timestamp):
-            die(
-                f"origin verification failed: {canonical_ref} (ts={origin_ts}) is older than target (ts={min_timestamp})",
-                where=where,
-                code=3,
-            )
+        _check_freshness(origin_ts)
         return {
             "verified": True,
             "origin_db": origin_label,
@@ -1128,6 +1716,7 @@ def _verify_record_in_conn(
             "origin_ts": origin_ts,
             "origin_project": str(h_proj or ""),
             "origin_operations": json.loads(h_ops_json or '["all"]'),
+            "origin_verification_level": str(h_vlevel or "declared"),
             "origin_texts": [str(h_verb or "")],
         }
 
@@ -1138,12 +1727,15 @@ def _verify_record_in_conn(
         op_expr = "operation" if "operation" in cols else "''"
         row = oconn.execute(
             f"SELECT project, action, {op_expr}, params_json, question_text, owner_answer_verbatim, "
-            "max_amount, currency, valid_until, status, created_at FROM approvals WHERE id = ?",
+            "max_amount, currency, valid_until, status, created_at, verification_level FROM approvals WHERE id = ?",
             (num_id,),
         ).fetchone()
         if not row:
             die(f"origin verification failed: {canonical_ref} not found in {origin_label}", where=where, code=3)
-        a_proj, a_act, a_op, a_params_json, a_q, a_ans, a_max, a_cur, a_until, a_status, a_created = row
+        (
+            a_proj, a_act, a_op, a_params_json, a_q, a_ans,
+            a_max, a_cur, a_until, a_status, a_created, a_vlevel,
+        ) = row
         eff_status = (
             "expired"
             if (str(a_status) == "available" and a_until is not None and int(a_until) <= now)
@@ -1168,12 +1760,7 @@ def _verify_record_in_conn(
                 code=3,
             )
         origin_ts = int(a_created or 0)
-        if min_timestamp is not None and origin_ts < int(min_timestamp):
-            die(
-                f"origin verification failed: {canonical_ref} (ts={origin_ts}) is older than target (ts={min_timestamp})",
-                where=where,
-                code=3,
-            )
+        _check_freshness(origin_ts)
         return {
             "verified": True,
             "origin_db": origin_label,
@@ -1188,6 +1775,8 @@ def _verify_record_in_conn(
             "origin_operation": str(a_op or ""),
             "origin_max_amount": a_max,
             "origin_currency": str(a_cur or ""),
+            "origin_valid_until": a_until,
+            "origin_verification_level": str(a_vlevel or "declared"),
             "origin_params": json.loads(a_params_json or "{}"),
             "origin_texts": [str(a_q or ""), str(a_ans or "")],
         }
@@ -1196,15 +1785,15 @@ def _verify_record_in_conn(
         if not _has_table(oconn, "owner_utterances"):
             die(f"origin verification failed: owner_utterances table missing in {origin_label}", where=where, code=3)
         row = oconn.execute(
-            "SELECT actor, full_verbatim, recorded_at, source_ref FROM owner_utterances WHERE id = ?",
+            "SELECT actor, full_verbatim, recorded_at, source_ref, verification_level FROM owner_utterances WHERE id = ?",
             (num_id,),
         ).fetchone()
         if not row:
             die(f"origin verification failed: {canonical_ref} not found in {origin_label}", where=where, code=3)
-        u_actor, u_verb, u_ts, _u_ref = row
+        u_actor, u_verb, u_ts, _u_ref, u_vlevel = row
         if expected_actor == "owner" and str(u_actor) != "owner":
             die(f"origin verification failed: {canonical_ref} is not owner-authored", where=where, code=3)
-        if not _verbatim_matches_source(expected_verbatim, [str(u_verb or "")]):
+        if not _verbatim_matches_source(expected_verbatim, [str(u_verb or "")], allow_sentence_split=True):
             die(
                 f"origin verification failed: claimed verbatim does not match exact/complete sentence of "
                 f"{canonical_ref} in {origin_label}",
@@ -1212,12 +1801,7 @@ def _verify_record_in_conn(
                 code=3,
             )
         origin_ts = int(u_ts or 0)
-        if min_timestamp is not None and origin_ts < int(min_timestamp):
-            die(
-                f"origin verification failed: {canonical_ref} (ts={origin_ts}) is older than target (ts={min_timestamp})",
-                where=where,
-                code=3,
-            )
+        _check_freshness(origin_ts)
         return {
             "verified": True,
             "origin_db": origin_label,
@@ -1227,6 +1811,7 @@ def _verify_record_in_conn(
             "origin_actor": str(u_actor),
             "origin_status": "active",
             "origin_ts": origin_ts,
+            "origin_verification_level": str(u_vlevel or "declared"),
             "origin_texts": [str(u_verb or "")],
         }
 
@@ -1251,14 +1836,16 @@ def _verify_record_in_conn(
 
     prov_actor: Optional[str] = None
     prov_verbatim = ""
+    prov_vlevel = "legacy"
     if _has_table(oconn, "record_provenance"):
         prow = oconn.execute(
-            "SELECT actor, verbatim_text FROM record_provenance WHERE object_id = ?",
+            "SELECT actor, verbatim_text, verification_level FROM record_provenance WHERE object_id = ?",
             (num_id,),
         ).fetchone()
         if prow:
             prov_actor = str(prow[0])
             prov_verbatim = str(prow[1] or "")
+            prov_vlevel = str(prow[2] or "declared")
 
     origin_texts: List[str] = []
     inferred_actor = "agent"
@@ -1287,10 +1874,8 @@ def _verify_record_in_conn(
                 and prov_actor is None
                 and _is_legacy_owner_quoted_claim(stmt)
             ):
-                # Pre-governance historical claim explicitly quoting owner verbatim inside «...»
                 inferred_actor = "owner"
                 origin_is_legacy_claim = True
-                origin_texts.extend(m.group(1) for m in _GUILLEMET_RE.finditer(stmt))
                 origin_texts.append(stmt)
             else:
                 inferred_actor = "agent"
@@ -1301,10 +1886,21 @@ def _verify_record_in_conn(
         ).fetchone()
         if r and r[0]:
             origin_texts.append(str(r[0]))
-        # Never assume an unattributed task is owner-authored.
         inferred_actor = prov_actor if prov_actor and prov_actor != "legacy" else "agent"
+        if allow_legacy_claim and prov_actor is None and r and _is_legacy_owner_quoted_claim(str(r[0] or "")):
+            inferred_actor = "owner"
+            origin_is_legacy_claim = True
     elif otype == "decision":
-        inferred_actor = "agent"
+        r = oconn.execute(
+            "SELECT decision_text, summary FROM decisions WHERE object_id = ?", (num_id,)
+        ).fetchone()
+        dec_text = str(r[0] or "") if r else ""
+        if allow_legacy_claim and prov_actor is None and _is_legacy_owner_quoted_claim(dec_text):
+            inferred_actor = "owner"
+            origin_is_legacy_claim = True
+            origin_texts.append(dec_text)
+        else:
+            inferred_actor = "agent"
     else:
         inferred_actor = "agent"
 
@@ -1312,7 +1908,7 @@ def _verify_record_in_conn(
         origin_texts.insert(0, prov_verbatim)
 
     origin_actor = prov_actor if (prov_actor and prov_actor != "legacy") else inferred_actor
-    if expected_actor == "owner" and (otype == "decision" or origin_actor != "owner"):
+    if expected_actor == "owner" and ((otype == "decision" and not origin_is_legacy_claim) or origin_actor != "owner"):
         die(
             f"origin verification failed: origin #{num_id} in {origin_label} is "
             f"{otype} (actor={origin_actor}), not an owner record",
@@ -1320,26 +1916,24 @@ def _verify_record_in_conn(
             code=3,
         )
 
-    if not _verbatim_matches_source(expected_verbatim, origin_texts):
+    # M3: strict owner-only verbatim matching; agent commentary & partial self-corrected
+    # sentences are NEVER accepted as verified owner words.
+    if not _verbatim_matches_source(expected_verbatim, origin_texts, allow_sentence_split=False):
         die(
-            f"origin verification failed: claimed verbatim text does not match exact/complete sentence of "
-            f"origin #{num_id} ({otype}) in {origin_label}",
+            f"origin verification failed: claimed verbatim text does not match exact/complete owner quote of "
+            f"origin #{num_id} ({otype}) in {origin_label} "
+            "(agent commentary and partial self-corrected excerpts are rejected)",
             where=where,
             code=3,
         )
-    if expected_question and not _verbatim_matches_source(expected_question, origin_texts):
+    if expected_question and not _verbatim_matches_source(expected_question, origin_texts, allow_sentence_split=False):
         die(
             f"origin verification failed: claimed question does not match origin #{num_id} ({otype}) in {origin_label}",
             where=where,
             code=3,
         )
     origin_ts = max(eff_ts, created_ts, obj_created_at)
-    if min_timestamp is not None and origin_ts < int(min_timestamp):
-        die(
-            f"origin verification failed: object #{num_id} (ts={origin_ts}) is older than target (ts={min_timestamp})",
-            where=where,
-            code=3,
-        )
+    _check_freshness(origin_ts)
 
     return {
         "verified": True,
@@ -1351,6 +1945,7 @@ def _verify_record_in_conn(
         "origin_status": "active" if is_live else "inactive",
         "origin_ts": origin_ts,
         "origin_is_legacy_claim": origin_is_legacy_claim,
+        "origin_verification_level": prov_vlevel,
         "origin_texts": origin_texts,
     }
 
@@ -1364,15 +1959,31 @@ def _verify_origin_record(
     expected_question: str = "",
     allow_legacy_claim: bool = False,
     require_active: bool = True,
+    allow_lifted_hold: bool = False,
     min_timestamp: Optional[int] = None,
+    strict_after_ts: Optional[int] = None,
     where: str = "verify-origin",
 ) -> Dict[str, Any]:
-    """Read-only verification of a forwarded record against its claimed origin DB."""
+    """Read-only verification of a forwarded record against its claimed origin DB.
+    Refuses self-verification against the current local DB (Owner Condition #5)."""
     if not origin_db or origin_ref_raw is None or not str(origin_ref_raw).strip():
         die("--verify-origin requires both --origin-db and --origin-id", where=where, code=2)
     origin_path = Path(origin_db).expanduser().resolve()
     if not origin_path.is_file():
         die(f"origin verification failed: origin DB not found at {origin_path}", where=where, code=3)
+    try:
+        local_path = resolve_db_path().resolve()
+        if _same_file(origin_path, local_path):
+            die(
+                "origin verification failed: --origin-db cannot be the same database as the local DB "
+                "(use --verify-session-log to verify local owner utterances)",
+                where=where,
+                code=3,
+            )
+    except SystemExit:
+        raise
+    except Exception:
+        pass
 
     uri = f"file:{origin_path}?mode=ro"
     try:
@@ -1389,7 +2000,9 @@ def _verify_origin_record(
             expected_question=expected_question,
             allow_legacy_claim=allow_legacy_claim,
             require_active=require_active,
+            allow_lifted_hold=allow_lifted_hold,
             min_timestamp=min_timestamp,
+            strict_after_ts=strict_after_ts,
             where=where,
         )
     finally:
@@ -1405,15 +2018,18 @@ def _verify_utterance_binding(
 ) -> Dict[str, Any]:
     if not _has_table(conn, "owner_utterances"):
         die("owner_utterances table missing; run `memgraph migrate` first", where=where, code=2)
+    ucols = _table_columns(conn, "owner_utterances")
+    sl_expr = "session_log_ref" if "session_log_ref" in ucols else "''"
     row = conn.execute(
-        "SELECT actor, full_verbatim, source_ref, recorded_at FROM owner_utterances WHERE id = ?",
+        f"SELECT actor, full_verbatim, source_ref, recorded_at, verification_level, {sl_expr} "
+        "FROM owner_utterances WHERE id = ?",
         (int(utterance_id),),
     ).fetchone()
     if not row:
         die(f"utterance:{utterance_id} not found", where=where, code=2)
     if str(row[0]) != "owner":
         die(f"utterance:{utterance_id} is not owner-authored", where=where, code=3)
-    if not _verbatim_matches_source(expected_verbatim, [str(row[1] or "")]):
+    if not _verbatim_matches_source(expected_verbatim, [str(row[1] or "")], allow_sentence_split=True):
         die(
             f"authority violation: part verbatim does not match an exact complete sentence/quote "
             f"of utterance:{utterance_id}",
@@ -1425,6 +2041,8 @@ def _verify_utterance_binding(
         "full_verbatim": str(row[1] or ""),
         "source_ref": str(row[2] or ""),
         "recorded_at": int(row[3] or 0),
+        "verification_level": str(row[4] or "declared"),
+        "session_log_ref": str(row[5] or ""),
     }
 
 
@@ -1438,6 +2056,7 @@ def _validate_standing_rule_write(
     origin_db: str,
     origin_ref_raw: Any,
     verify_origin: bool,
+    verify_session_log: str = "",
     allow_legacy_claim: bool = False,
     utterance_id: Optional[int] = None,
     conn_for_utterance: Optional[sqlite3.Connection] = None,
@@ -1476,11 +2095,16 @@ def _validate_standing_rule_write(
         )
     effective_verbatim = clean_text
 
-    if utterance_id is not None and conn_for_utterance is not None:
-        _verify_utterance_binding(conn_for_utterance, int(utterance_id), effective_verbatim, where=where)
-
     verification_level = "declared"
     verified_at: Optional[int] = None
+    session_log_ref = ""
+    if utterance_id is not None and conn_for_utterance is not None:
+        uinfo = _verify_utterance_binding(conn_for_utterance, int(utterance_id), effective_verbatim, where=where)
+        if uinfo.get("verification_level") == "verified":
+            verification_level = "verified"
+            verified_at = now_utc()
+            session_log_ref = uinfo.get("session_log_ref", "")
+
     norm_origin_db = _canonical_origin_db(origin_db)
     origin_id_int: Optional[int] = None
     origin_ref_canon = ""
@@ -1502,6 +2126,16 @@ def _validate_standing_rule_write(
         norm_origin_db = ver["origin_db"]
         origin_id_int = ver["origin_id"]
         origin_ref_canon = ver["origin_ref"]
+    elif (verify_session_log or "").strip():
+        sver = _verify_session_log(
+            verify_session_log,
+            effective_verbatim,
+            allow_sentence_split=(utterance_id is not None),
+            where=where,
+        )
+        verification_level = "verified"
+        verified_at = now_utc()
+        session_log_ref = sver["session_log_ref"]
 
     return {
         "actor": "owner",
@@ -1511,6 +2145,7 @@ def _validate_standing_rule_write(
         "origin_db": norm_origin_db,
         "origin_id": origin_id_int,
         "origin_ref": origin_ref_canon,
+        "session_log_ref": session_log_ref,
         "verification_level": verification_level,
         "verified_at": verified_at,
     }
@@ -1578,13 +2213,15 @@ def _active_holds(
     cols = _table_columns(conn, "holds")
     origin_ref_expr = "origin_ref" if "origin_ref" in cols else "''"
     utt_expr = "utterance_id" if "utterance_id" in cols else "NULL"
+    sl_expr = "session_log_ref" if "session_log_ref" in cols else "''"
+    pl_expr = "partial_lifts_json" if "partial_lifts_json" in cols else "'[]'"
     rows = conn.execute(
         f"""
         SELECT id, source_object_id, project, operations_json, reason, verbatim_text,
                release_condition, valid_until, status, actor, source_ref,
-               origin_db, origin_id, {origin_ref_expr}, {utt_expr},
+               origin_db, origin_id, {origin_ref_expr}, {utt_expr}, {sl_expr},
                verification_level, verified_at,
-               started_at, lifted_at, lifted_reason, lifted_verbatim, lifted_source_ref
+               started_at, lifted_at, lifted_reason, lifted_verbatim, lifted_source_ref, {pl_expr}
         FROM holds
         ORDER BY started_at DESC, id DESC
         """
@@ -1622,13 +2259,15 @@ def _active_holds(
                 "origin_id": r[12],
                 "origin_ref": str(r[13] or (f"object:{r[12]}" if r[12] is not None else "")),
                 "utterance_id": r[14],
-                "verification_level": str(r[15] or "declared"),
-                "verified_at": r[16],
-                "started_at": int(r[17]),
-                "lifted_at": r[18],
-                "lifted_reason": str(r[19] or ""),
-                "lifted_verbatim": str(r[20] or ""),
-                "lifted_source_ref": str(r[21] or ""),
+                "session_log_ref": str(r[15] or ""),
+                "verification_level": str(r[16] or "declared"),
+                "verified_at": r[17],
+                "started_at": int(r[18]),
+                "lifted_at": r[19],
+                "lifted_reason": str(r[20] or ""),
+                "lifted_verbatim": str(r[21] or ""),
+                "lifted_source_ref": str(r[22] or ""),
+                "partial_lifts": json.loads(r[23] or "[]"),
             }
         )
     return result
@@ -1657,6 +2296,9 @@ def _open_orders(
         canc_expr = "COALESCE(m.items_cancelled, 0)" if "items_cancelled" in tm_cols else "0"
         obs_r_expr = "COALESCE(m.obsolete_reason, '')" if "obsolete_reason" in tm_cols else "''"
         canc_r_expr = "COALESCE(m.cancelled_reason, '')" if "cancelled_reason" in tm_cols else "''"
+        done_i_expr = "COALESCE(m.done_items_json, '[]')" if "done_items_json" in tm_cols else "'[]'"
+        obs_i_expr = "COALESCE(m.obsolete_items_json, '[]')" if "obsolete_items_json" in tm_cols else "'[]'"
+        canc_i_expr = "COALESCE(m.cancelled_items_json, '[]')" if "cancelled_items_json" in tm_cols else "'[]'"
         sql = f"""
             SELECT t.object_id, t.title, t.summary, t.status, t.priority,
                    t.opened_at, t.closed_at, t.due_at,
@@ -1672,7 +2314,10 @@ def _open_orders(
                    {obs_r_expr},
                    {canc_r_expr},
                    COALESCE(m.closed_reason, ''),
-                   COALESCE(m.closed_by, '')
+                   COALESCE(m.closed_by, ''),
+                   {done_i_expr},
+                   {obs_i_expr},
+                   {canc_i_expr}
             FROM tasks t
             LEFT JOIN task_meta m ON m.task_object_id = t.object_id
             {where_sql}
@@ -1683,7 +2328,7 @@ def _open_orders(
         sql = f"""
             SELECT t.object_id, t.title, t.summary, t.status, t.priority,
                    t.opened_at, t.closed_at, t.due_at,
-                   'operational_order', '', '', '', '', NULL, 0, 0, 0, '', '', '', ''
+                   'operational_order', '', '', '', '', NULL, 0, 0, 0, '', '', '', '', '[]', '[]', '[]'
             FROM tasks t
             {where_sql}
             ORDER BY COALESCE(t.opened_at, t.created_at) DESC, t.id DESC
@@ -1757,6 +2402,9 @@ def _open_orders(
                 "items_obsolete": items_obsolete,
                 "items_cancelled": items_cancelled,
                 "items_remaining": items_remaining,
+                "done_items": json.loads(r[21] or "[]"),
+                "obsolete_items": json.loads(r[22] or "[]"),
+                "cancelled_items": json.loads(r[23] or "[]"),
                 "obsolete_reason": str(r[17]),
                 "cancelled_reason": str(r[18]),
                 "closed_reason": str(r[19]),
@@ -1778,12 +2426,17 @@ def _active_approvals(
     op_expr = "operation" if "operation" in cols else "''"
     oref_expr = "origin_ref" if "origin_ref" in cols else "''"
     utt_expr = "utterance_id" if "utterance_id" in cols else "NULL"
+    ck_expr = "consent_key" if "consent_key" in cols else "''"
+    sl_expr = "session_log_ref" if "session_log_ref" in cols else "''"
+    ec_at_expr = "execution_claimed_at" if "execution_claimed_at" in cols else "NULL"
+    ec_by_expr = "execution_claimed_by" if "execution_claimed_by" in cols else "''"
     rows = conn.execute(
         f"""
         SELECT id, source_object_id, project, action, {op_expr}, params_json, question_text,
                owner_answer_verbatim, source_ref, origin_db, origin_id, {oref_expr}, {utt_expr},
                verification_level, verified_at, max_amount, currency, valid_until,
-               status, reserved_by, reserved_at, resolved_at, resolution_note, created_at
+               status, reserved_by, reserved_at, resolved_at, resolution_note, created_at,
+               {ck_expr}, {sl_expr}, {ec_at_expr}, {ec_by_expr}
         FROM approvals
         ORDER BY created_at DESC, id DESC
         """
@@ -1825,6 +2478,10 @@ def _active_approvals(
                 "resolved_at": r[21],
                 "resolution_note": str(r[22] or ""),
                 "created_at": int(r[23]),
+                "consent_key": str(r[24] or ""),
+                "session_log_ref": str(r[25] or ""),
+                "execution_claimed_at": r[26],
+                "execution_claimed_by": str(r[27] or ""),
             }
         )
     return out
@@ -1843,6 +2500,7 @@ def add_relation(
     evidence_chunk_id: Optional[int] = None,
     confidence: float = 1.0,
     allow_owner_override: bool = False,
+    auth_verified: bool = False,
 ) -> None:
     if relation in ("supersedes", "invalidates") and not allow_owner_override:
         if _is_owner_authority_target(conn, target_id):
@@ -1859,7 +2517,7 @@ def add_relation(
                     code=3,
                 )
             src_live, src_eff, src_created, _src_title, _src_texts = _object_live_and_timestamp(conn, source_id)
-            _tgt_live, tgt_eff, tgt_created, _tgt_title, _tgt_texts = _object_live_and_timestamp(conn, target_id)
+            _tgt_live, tgt_eff, tgt_created, tgt_title, _tgt_texts = _object_live_and_timestamp(conn, target_id)
             if not src_live:
                 die(
                     f"authority violation: inactive/superseded/retired record #{source_id} cannot "
@@ -1870,12 +2528,31 @@ def add_relation(
             if (
                 src_eff < tgt_eff
                 or src_created < tgt_created
-                or (src_eff == tgt_eff and src_created == tgt_created and int(source_id) < int(target_id))
+                or (src_eff == tgt_eff and src_created == tgt_created and int(source_id) <= int(target_id))
             ):
                 die(
                     f"authority violation: older record #{source_id} (effective={src_eff}, created={src_created}) "
                     f"cannot {relation} newer owner-authority record #{target_id} "
                     f"(effective={tgt_eff}, created={tgt_created})",
+                    where="authority",
+                    code=3,
+                )
+            # M4 unified target-specificity & authorization check across ALL callers
+            # (write-claim --relation supersedes, write-relation, write-policy):
+            # an unrelated newer owner policy/claim:rule CANNOT supersede another owner directive
+            # without an explicit policy retirement link or verified targeted authorization!
+            retires_match = conn.execute(
+                """
+                SELECT 1 FROM policies sp JOIN policies tp ON sp.retires_policy_id = tp.id
+                WHERE sp.object_id = ? AND tp.object_id = ?
+                """,
+                (int(source_id), int(target_id)),
+            ).fetchone() is not None
+            if not retires_match and not auth_verified:
+                die(
+                    f"authority violation: #{source_id} cannot {relation} owner-authority record "
+                    f"#{target_id} ('{tgt_title}') without explicit policy --retires or verified targeted "
+                    "owner authorization (--approval-id / --verify-session-log / --verify-origin)",
                     where="authority",
                     code=3,
                 )
@@ -2751,9 +3428,15 @@ def render_startup_slice(conn: sqlite3.Connection, db_size: int = 0) -> str:
         return f"- #{oid} {day(epoch)} {_clip(text, limit)}"
 
     # 1. ACTIVE HOLDS / STOPS — ALWAYS FIRST
+    audit_status = _holds_audit_status(conn)
     holds = _active_holds(conn)
+    hold_rows: List[str] = []
+    if audit_status == "pending_audit":
+        hold_rows.append(
+            "- AUDIT PENDING (fail-closed): legacy holds not yet verified after migration; "
+            "run promote-legacy-hold on active stops and confirm with `memgraph verify-holds-audit`"
+        )
     if holds:
-        hold_rows = []
         for h in holds:
             ops_str = ",".join(h["operations"])
             until = f" until {day(h['valid_until'])}" if h["valid_until"] else ""
@@ -2761,6 +3444,7 @@ def render_startup_slice(conn: sqlite3.Connection, db_size: int = 0) -> str:
                 f"- hold:{h['hold_id']} [{ops_str}{until}] {_clip(h['reason'], 110)} | "
                 f"release: {_clip(h['release_condition'], 60)}"
             )
+    if hold_rows:
         section(
             "ACTIVE HOLDS — STOP / RESTRICTIONS",
             850,
@@ -4717,9 +5401,11 @@ def cmd_write_claim(args: argparse.Namespace) -> None:
     verified_at: Optional[int] = None
     origin_id_int: Optional[int] = None
     origin_ref_canon = ""
+    session_log_ref = ""
     norm_origin_db = _canonical_origin_db(origin_db)
     permanence_reason = (getattr(args, "permanence_reason", "") or "").strip()
     source_ref = (getattr(args, "source_ref", "") or "").strip()
+    verify_session_log_path = (getattr(args, "verify_session_log", "") or "").strip()
 
     if claim_type == "rule":
         conn_chk = connect(resolve_db_path(), need_vec=False) if utterance_id is not None else None
@@ -4733,6 +5419,7 @@ def cmd_write_claim(args: argparse.Namespace) -> None:
                 origin_db=origin_db,
                 origin_ref_raw=origin_id_raw,
                 verify_origin=bool(getattr(args, "verify_origin", False)),
+                verify_session_log=verify_session_log_path,
                 allow_legacy_claim=allow_legacy_claim,
                 utterance_id=utterance_id,
                 conn_for_utterance=conn_chk,
@@ -4747,6 +5434,7 @@ def cmd_write_claim(args: argparse.Namespace) -> None:
         norm_origin_db = validated["origin_db"]
         origin_id_int = validated["origin_id"]
         origin_ref_canon = validated["origin_ref"]
+        session_log_ref = validated["session_log_ref"]
         verification_level = validated["verification_level"]
         verified_at = validated["verified_at"]
     else:
@@ -4756,12 +5444,16 @@ def cmd_write_claim(args: argparse.Namespace) -> None:
         if utterance_id is not None:
             conn_u = connect(resolve_db_path(), need_vec=False)
             try:
-                _verify_utterance_binding(
+                uinfo = _verify_utterance_binding(
                     conn_u,
                     int(utterance_id),
                     (getattr(args, "verbatim", "") or statement),
                     where="write-claim",
                 )
+                if uinfo.get("verification_level") == "verified":
+                    verification_level = "verified"
+                    verified_at = ts
+                    session_log_ref = uinfo.get("session_log_ref", "")
             finally:
                 conn_u.close()
         if getattr(args, "verify_origin", False):
@@ -4778,6 +5470,54 @@ def cmd_write_claim(args: argparse.Namespace) -> None:
             norm_origin_db = ver["origin_db"]
             origin_id_int = ver["origin_id"]
             origin_ref_canon = ver["origin_ref"]
+        elif verify_session_log_path:
+            sver = _verify_session_log(
+                verify_session_log_path,
+                (getattr(args, "verbatim", "") or statement),
+                where="write-claim",
+            )
+            verification_level = "verified"
+            verified_at = ts
+            session_log_ref = sver["session_log_ref"]
+
+    # M4: If write-claim simultaneously creates supersedes/invalidates edges onto any
+    # owner-authority target, run the exact same unified authorization check BEFORE writing!
+    rel_kind = args.relation or "about"
+    rel_auth_map: Dict[int, Dict[str, Any]] = {}
+    if rel_kind in ("supersedes", "invalidates") and (args.relates_to or []):
+        conn_rel = connect(resolve_db_path(), need_vec=False)
+        try:
+            for rel_target_raw in args.relates_to:
+                rt = int(rel_target_raw)
+                if _is_owner_authority_target(conn_rel, rt):
+                    if claim_type != "rule" or actor != "owner":
+                        die(
+                            f"authority violation: claim ({claim_type}, actor={actor}) cannot "
+                            f"{rel_kind} owner-authority record #{rt}",
+                            where="write-claim",
+                            code=3,
+                        )
+                    _tl, teff, tcr, ttitle, _tt = _object_live_and_timestamp(conn_rel, rt)
+                    rel_auth_map[rt] = _verify_owner_change_auth(
+                        conn_rel,
+                        target_oid=rt,
+                        target_title=ttitle,
+                        target_min_ts=max(teff, tcr),
+                        allowed_approval_actions=("supersede_directive", "invalidate_directive", "reclassify_record"),
+                        approval_id=getattr(args, "approval_id", None),
+                        approval_token=(getattr(args, "approval_token", "") or ""),
+                        auth_id=None,
+                        auth_verbatim=statement,
+                        origin_db=origin_db,
+                        origin_id=origin_id_raw,
+                        verify_origin=False,
+                        verify_session_log=verify_session_log_path,
+                        require_target_mention=True,
+                        intent="change_directive",
+                        where="write-claim",
+                    )
+        finally:
+            conn_rel.close()
 
     entity_object_id: Optional[int] = None
     if args.entity:
@@ -4852,6 +5592,7 @@ def cmd_write_claim(args: argparse.Namespace) -> None:
             origin_db=norm_origin_db,
             origin_id=origin_id_int,
             origin_ref=origin_ref_canon,
+            session_log_ref=session_log_ref,
             utterance_id=utterance_id,
             verification_level=verification_level,
             verified_at=verified_at,
@@ -4866,7 +5607,12 @@ def cmd_write_claim(args: argparse.Namespace) -> None:
             ts=ts,
         )
         for rel_target in args.relates_to or []:
-            add_relation(conn, obj_id, args.relation or "about", int(rel_target))
+            rt = int(rel_target)
+            if rt in rel_auth_map:
+                _consume_auth_approval_in_tx(
+                    conn, rel_auth_map[rt], note=f"{rel_kind} #{rt} via claim #{obj_id}", ts=ts, by="write-claim"
+                )
+            add_relation(conn, obj_id, rel_kind, rt, auth_verified=(rt in rel_auth_map))
         conn.execute("COMMIT")
     except BaseException:
         conn.rollback()
@@ -5931,27 +6677,36 @@ def _verify_owner_change_auth(
     origin_db: str,
     origin_id: Any,
     verify_origin: bool,
+    verify_session_log: str = "",
     require_target_mention: bool = True,
     require_origin_match_db: str = "",
+    strict_after: bool = False,
+    intent: str = "change_directive",
+    requested_ops: Optional[Sequence[str]] = None,
     where: str,
 ) -> Dict[str, Any]:
-    """Verify a concrete, active, newer owner authorization for retiring, reclassifying,
-    cancelling, retracting, or lifting an owner-governed record.
+    """Verify a concrete, active, newer, EXTERNALLY VERIFIED owner authorization for
+    retiring, reclassifying, cancelling, retracting, superseding, or lifting an
+    owner-governed record (M2, M4, Owner Condition #5).
 
-    Arbitrary text references (--owner-ref) are never accepted as authorization."""
+    Self-declared (verification_level != 'verified') local records NEVER grant new authority.
+    Protests, questions, and repeat-stop texts are rejected even if they mention target IDs."""
     now = now_utc()
     if approval_id is not None:
         if not _has_table(conn, "approvals"):
             die("approvals table missing; run `memgraph migrate` first", where=where, code=2)
         row = conn.execute(
             "SELECT action, project, params_json, status, reservation_token, valid_until, "
-            "created_at, verification_level, origin_db, origin_ref, owner_answer_verbatim "
+            "created_at, verification_level, origin_db, origin_ref, owner_answer_verbatim, question_text "
             "FROM approvals WHERE id = ?",
             (int(approval_id),),
         ).fetchone()
         if not row:
             die(f"authorization failed: approval:{approval_id} not found", where=where, code=3)
-        a_act, a_proj, a_params_json, a_status, a_tok, a_until, a_created, a_vlevel, a_odb, a_oref, a_ans = row
+        (
+            a_act, a_proj, a_params_json, a_status, a_tok, a_until,
+            a_created, a_vlevel, a_odb, a_oref, a_ans, a_q,
+        ) = row
         if str(a_act) not in allowed_approval_actions:
             die(
                 f"authorization failed: approval:{approval_id} has action '{a_act}', "
@@ -5959,20 +6714,37 @@ def _verify_owner_change_auth(
                 where=where,
                 code=3,
             )
+        if str(a_vlevel) != "verified":
+            die(
+                f"authorization failed: approval:{approval_id} has verification_level='{a_vlevel}', not 'verified'; "
+                "self-declared local approvals cannot grant new authority (verify via --verify-session-log or --verify-origin)",
+                where=where,
+                code=3,
+            )
+        if require_origin_match_db:
+            if _canonical_origin_db(str(a_odb or "")) != _canonical_origin_db(require_origin_match_db):
+                die(
+                    f"authorization failed: cross-DB governed record requires verified approval originating from {require_origin_match_db}",
+                    where=where,
+                    code=3,
+                )
         if a_until is not None and int(a_until) <= now:
             die(f"authorization failed: approval:{approval_id} has expired", where=where, code=3)
-        if int(a_created or 0) < int(target_min_ts):
+        if strict_after:
+            if int(a_created or 0) <= int(target_min_ts):
+                die(
+                    f"authorization failed: approval:{approval_id} (ts={a_created}) must be strictly newer "
+                    f"than target (ts={target_min_ts})",
+                    where=where,
+                    code=3,
+                )
+        elif int(a_created or 0) < int(target_min_ts):
             die(
                 f"authorization failed: approval:{approval_id} (ts={a_created}) is older than target (ts={target_min_ts})",
                 where=where,
                 code=3,
             )
-        if require_origin_match_db and str(a_vlevel) != "verified":
-            die(
-                f"authorization failed: cross-DB governed record requires verified approval (got verification_level={a_vlevel})",
-                where=where,
-                code=3,
-            )
+        _check_intent_text(str(a_ans or ""), intent=intent, where=where)
         if str(a_status) == "reserved":
             if not approval_token or str(a_tok) != approval_token.strip():
                 die(
@@ -5995,14 +6767,33 @@ def _verify_owner_change_auth(
                 matched_target = True
             elif isinstance(params.get("target_ids"), list) and int(target_oid) in params["target_ids"]:
                 matched_target = True
-            elif isinstance(params.get("project"), str) and target_title and params["project"].strip().lower() == target_title.strip().lower():
-                matched_target = True
+            elif intent == "lift_hold" and target_title:
+                proj_param = str(params.get("project") or a_proj or "").strip().lower()
+                if proj_param and proj_param == target_title.strip().lower():
+                    matched_target = True
             if not matched_target:
                 die(
                     f"authorization failed: approval:{approval_id} params {params} do not specifically target #{target_oid}",
                     where=where,
                     code=3,
                 )
+        if intent == "lift_hold" and requested_ops:
+            allowed_ops_raw = params.get("operations")
+            if allowed_ops_raw is not None:
+                allowed_ops = (
+                    [str(x).strip().lower() for x in allowed_ops_raw]
+                    if isinstance(allowed_ops_raw, list)
+                    else _validate_operations(str(allowed_ops_raw), allow_multiple=True, where=where)
+                )
+                if "all" not in allowed_ops:
+                    extra_ops = [op for op in requested_ops if op not in allowed_ops]
+                    if extra_ops:
+                        die(
+                            f"authorization failed: approval:{approval_id} only authorizes lifting {allowed_ops}, "
+                            f"not {list(requested_ops)}",
+                            where=where,
+                            code=3,
+                        )
         return {
             "mode": "approval",
             "approval_id": int(approval_id),
@@ -6010,8 +6801,9 @@ def _verify_owner_change_auth(
             "approval_token": str(a_tok or ""),
             "origin_db": str(a_odb or ""),
             "origin_ref": str(a_oref or ""),
-            "verification_level": str(a_vlevel or "declared"),
+            "verification_level": "verified",
             "verbatim": str(a_ans or ""),
+            "params": params,
         }
 
     if verify_origin:
@@ -6028,17 +6820,90 @@ def _verify_owner_change_auth(
             auth_verbatim,
             expected_actor="owner",
             require_active=True,
-            min_timestamp=target_min_ts,
+            allow_lifted_hold=(intent == "lift_hold"),
+            min_timestamp=None if strict_after else target_min_ts,
+            strict_after_ts=target_min_ts if strict_after else None,
             where=where,
         )
-        if require_target_mention and target_oid is not None:
-            if not _text_references_target([auth_verbatim, *ver.get("origin_texts", [])], target_oid, target_title):
+        _check_intent_text(auth_verbatim, intent=intent, where=where)
+        if intent == "lift_hold":
+            # M2: ONLY a verified lift_hold/resume_project approval or an already-lifted hold
+            # in origin_db may authorize lifting a hold; NEVER a general policy (#430) or raw claim!
+            otype = ver.get("origin_type")
+            if otype == "approval":
+                if ver.get("origin_action") not in allowed_approval_actions:
+                    die(
+                        f"authorization failed: origin {ver['origin_ref']} has action '{ver.get('origin_action')}', "
+                        f"not one of {', '.join(allowed_approval_actions)}",
+                        where=where,
+                        code=3,
+                    )
+                if ver.get("origin_verification_level") != "verified":
+                    die(
+                        f"authorization failed: origin {ver['origin_ref']} is not verified "
+                        f"(verification_level={ver.get('origin_verification_level')})",
+                        where=where,
+                        code=3,
+                    )
+                oproj = str(ver.get("origin_project") or "").strip().lower()
+                if target_title and oproj and oproj != target_title.strip().lower():
+                    die(
+                        f"authorization failed: origin {ver['origin_ref']} is scoped to project '{oproj}', "
+                        f"not '{target_title}'",
+                        where=where,
+                        code=3,
+                    )
+            elif otype in ("hold_lifted", "hold_partial_lift"):
+                oproj = str(ver.get("origin_project") or "").strip().lower()
+                if target_title and oproj and oproj != target_title.strip().lower():
+                    die(
+                        f"authorization failed: lifted origin {ver['origin_ref']} is for project '{oproj}', "
+                        f"not '{target_title}'",
+                        where=where,
+                        code=3,
+                    )
+                if otype == "hold_partial_lift" and requested_ops:
+                    lifted_ops = [str(x).strip().lower() for x in ver.get("origin_operations", [])]
+                    extra_ops = [op for op in requested_ops if op not in lifted_ops]
+                    if extra_ops:
+                        die(
+                            f"authorization failed: origin {ver['origin_ref']} only partially lifted {lifted_ops}, "
+                            f"not {list(requested_ops)}",
+                            where=where,
+                            code=3,
+                        )
+            else:
                 die(
-                    f"authorization failed: verified owner record {ver['origin_ref']} does not specifically reference "
-                    f"target #{target_oid} ('{target_title}')",
+                    f"authorization failed: origin {ver['origin_ref']} (type={otype}) cannot lift a hold; "
+                    "only a verified lift_hold/resume_project approval or lifted origin hold is accepted "
+                    "(general policies and arbitrary claims are rejected)",
                     where=where,
                     code=3,
                 )
+        else:
+            # For directive changes via --verify-origin, require verified approval or explicit target match
+            if ver.get("origin_type") == "approval":
+                if ver.get("origin_action") not in allowed_approval_actions:
+                    die(
+                        f"authorization failed: origin {ver['origin_ref']} action '{ver.get('origin_action')}' "
+                        f"not in {list(allowed_approval_actions)}",
+                        where=where,
+                        code=3,
+                    )
+                if ver.get("origin_verification_level") != "verified":
+                    die(
+                        f"authorization failed: origin {ver['origin_ref']} is not verified",
+                        where=where,
+                        code=3,
+                    )
+            if require_target_mention and target_oid is not None:
+                if not _text_references_target([auth_verbatim, *ver.get("origin_texts", [])], target_oid, target_title):
+                    die(
+                        f"authorization failed: verified owner record {ver['origin_ref']} does not specifically reference "
+                        f"target #{target_oid} ('{target_title}')",
+                        where=where,
+                        code=3,
+                    )
         return {
             "mode": "origin",
             "origin_db": ver["origin_db"],
@@ -6048,48 +6913,70 @@ def _verify_owner_change_auth(
             "verbatim": auth_verbatim.strip(),
         }
 
-    if auth_id is not None and str(auth_id).strip():
+    if (verify_session_log or "").strip():
         if require_origin_match_db:
             die(
                 f"authorization failed: cross-DB governed record requires --verify-origin against {require_origin_match_db} "
-                "or a verified --approval-id",
+                "or a verified --approval-id originating there",
                 where=where,
                 code=3,
             )
-        akind, anum, acanon = _parse_origin_ref(auth_id, where=where)
-        if target_oid is not None and akind == "object" and anum == int(target_oid):
-            die(f"authorization failed: record #{target_oid} cannot authorize changing itself", where=where, code=3)
-        ver = _verify_record_in_conn(
-            conn,
-            "local DB",
-            acanon,
+        _check_intent_text(auth_verbatim, intent=intent, where=where)
+        sver = _verify_session_log(
+            verify_session_log,
             auth_verbatim,
-            expected_actor="owner",
-            require_active=True,
-            min_timestamp=target_min_ts,
+            strict_after_ts=target_min_ts if strict_after else None,
             where=where,
         )
+        if not strict_after and int(sver["msg_ts"]) < int(target_min_ts):
+            die(
+                f"authorization failed: session log owner message (ts={sver['msg_ts']}) is older than target (ts={target_min_ts})",
+                where=where,
+                code=3,
+            )
         if require_target_mention and target_oid is not None:
-            if not _text_references_target([auth_verbatim, *ver.get("origin_texts", [])], target_oid, target_title):
+            if not _text_references_target([auth_verbatim, sver["matched_text"]], target_oid, target_title):
                 die(
-                    f"authorization failed: local owner record {acanon} does not specifically reference "
+                    f"authorization failed: verified session log message does not specifically reference "
                     f"target #{target_oid} ('{target_title}')",
                     where=where,
                     code=3,
                 )
+        elif intent == "lift_hold" and target_title:
+            # For session-log hold lift, require explicit mention of project name or hold id
+            comb = f"{auth_verbatim}\n{sver['matched_text']}".casefold()
+            proj_norm = target_title.strip().casefold()
+            hold_id_pat = re.compile(rf"(?:hold\s*[:#]?\s*{target_oid}\b|(?:остановк|стоп)\w*\s*(?:№|#)?\s*{target_oid}\b)", re.I)
+            if proj_norm not in comb and not hold_id_pat.search(comb):
+                die(
+                    f"authorization failed: session log release message must explicitly name project '{target_title}' "
+                    f"or hold:{target_oid}",
+                    where=where,
+                    code=3,
+                )
         return {
-            "mode": "local_record",
-            "origin_db": str(resolve_db_path()),
-            "origin_id": ver["origin_id"],
-            "origin_ref": acanon,
-            "verification_level": "declared",
+            "mode": "session_log",
+            "origin_db": "",
+            "origin_id": None,
+            "origin_ref": sver["session_log_ref"],
+            "session_log_ref": sver["session_log_ref"],
+            "verification_level": "verified",
             "verbatim": auth_verbatim.strip(),
         }
 
+    if auth_id is not None and str(auth_id).strip():
+        die(
+            "authorization violation: unverified local --auth-id / --release-record-id cannot grant authority "
+            "to lift an owner hold or modify an owner directive (Owner Condition #5); supply a verified "
+            "--approval-id, --verify-session-log <transcript.jsonl>, or --origin-db + --origin-id + --verify-origin",
+            where=where,
+            code=3,
+        )
+
     die(
-        f"authorization violation: changing or retiring an active owner record requires verifiable newer owner "
-        "authorization (--approval-id, --auth-id + --auth-verbatim, or --origin-db + --origin-id + --verify-origin); "
-        "an unverified text string is not sufficient",
+        "authorization violation: modifying an active owner directive or lifting an owner hold requires "
+        "externally verified newer owner authorization (--approval-id verified via session log/origin, "
+        "--verify-session-log <transcript.jsonl>, or --origin-db + --origin-id + --verify-origin)",
         where=where,
         code=3,
     )
@@ -6147,6 +7034,7 @@ def cmd_write_policy(args: argparse.Namespace) -> None:
             origin_db=(getattr(args, "origin_db", "") or ""),
             origin_ref_raw=getattr(args, "origin_id", None),
             verify_origin=bool(getattr(args, "verify_origin", False)),
+            verify_session_log=(getattr(args, "verify_session_log", "") or ""),
             allow_legacy_claim=bool(getattr(args, "allow_legacy_claim", False)),
             utterance_id=utterance_id,
             conn_for_utterance=conn_pre if utterance_id is not None else None,
@@ -6156,6 +7044,7 @@ def cmd_write_policy(args: argparse.Namespace) -> None:
         old: Tuple[Optional[int], Optional[str], Optional[str], Optional[int]] = (None, None, None, None)
         locked_auth: Optional[Dict[str, Any]] = None
         if args.retires:
+            _check_intent_text(text, intent="change_directive", where="write-policy")
             old_row = conn_pre.execute(
                 "SELECT id, policy_name, status, effective_from FROM policies WHERE object_id=?",
                 (int(args.retires),),
@@ -6200,7 +7089,9 @@ def cmd_write_policy(args: argparse.Namespace) -> None:
                     origin_db=(getattr(args, "origin_db", "") or ""),
                     origin_id=getattr(args, "origin_id", None),
                     verify_origin=bool(getattr(args, "verify_origin", False)),
+                    verify_session_log=(getattr(args, "verify_session_log", "") or ""),
                     require_target_mention=True,
+                    intent="change_directive",
                     where="write-policy",
                 )
     finally:
@@ -6272,6 +7163,7 @@ def cmd_write_policy(args: argparse.Namespace) -> None:
             origin_db=validated["origin_db"],
             origin_id=validated["origin_id"],
             origin_ref=validated["origin_ref"],
+            session_log_ref=validated.get("session_log_ref", ""),
             utterance_id=utterance_id,
             verification_level=validated["verification_level"],
             verified_at=validated["verified_at"],
@@ -6359,7 +7251,9 @@ def cmd_write_relation(args: argparse.Namespace) -> None:
                 where="write-relation",
                 code=3,
             )
-        # Ensure specificity: an unrelated newer owner policy cannot arbitrarily supersede another owner policy.
+        # M4 unified authorization: an unrelated newer owner policy/rule CANNOT supersede
+        # another owner directive based on bare text mention; require explicit policy --retires
+        # or verified targeted owner authorization (--approval-id / --verify-session-log / --verify-origin).
         retires_match = conn.execute(
             """
             SELECT 1 FROM policies sp JOIN policies tp ON sp.retires_policy_id = tp.id
@@ -6367,30 +7261,24 @@ def cmd_write_relation(args: argparse.Namespace) -> None:
             """,
             (source_id, target_id),
         ).fetchone() is not None
-        approval_id = getattr(args, "approval_id", None)
-        if approval_id is not None:
+        if not retires_match:
             auth_info = _verify_owner_change_auth(
                 conn,
                 target_oid=target_id,
                 target_title=tgt_title,
                 target_min_ts=max(tgt_eff, tgt_created),
                 allowed_approval_actions=("supersede_directive", "invalidate_directive", "reclassify_record"),
-                approval_id=approval_id,
+                approval_id=getattr(args, "approval_id", None),
                 approval_token=(getattr(args, "approval_token", "") or ""),
-                auth_id=None,
-                auth_verbatim="",
-                origin_db="",
-                origin_id=None,
-                verify_origin=False,
+                auth_id=getattr(args, "auth_id", None),
+                auth_verbatim=(getattr(args, "auth_verbatim", "") or ("\n".join(src_texts) if src_texts else "")),
+                origin_db=(getattr(args, "origin_db", "") or ""),
+                origin_id=getattr(args, "origin_id", None),
+                verify_origin=bool(getattr(args, "verify_origin", False)),
+                verify_session_log=(getattr(args, "verify_session_log", "") or ""),
                 require_target_mention=True,
+                intent="change_directive",
                 where="write-relation",
-            )
-        elif not retires_match and not _text_references_target(src_texts, target_id, tgt_title):
-            die(
-                f"authority violation: #{source_id} does not specifically reference target #{target_id} "
-                f"('{tgt_title}') and no targeted --approval-id was supplied",
-                where="write-relation",
-                code=3,
             )
     ts = now_utc()
     try:
@@ -6406,6 +7294,7 @@ def cmd_write_relation(args: argparse.Namespace) -> None:
             target_id,
             evidence_chunk_id=args.evidence_chunk,
             confidence=args.confidence,
+            auth_verified=(auth_info is not None),
         )
         conn.execute("COMMIT")
     except BaseException:
@@ -6457,7 +7346,9 @@ def cmd_retract_relation(args: argparse.Namespace) -> None:
             origin_db=(getattr(args, "origin_db", "") or ""),
             origin_id=getattr(args, "origin_id", None),
             verify_origin=bool(getattr(args, "verify_origin", False)),
+            verify_session_log=(getattr(args, "verify_session_log", "") or ""),
             require_target_mention=True,
+            intent="change_directive",
             where="retract-relation",
         )
     ts = now_utc()
@@ -6617,6 +7508,26 @@ def cmd_migrate(args: argparse.Namespace) -> None:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (GOVERNANCE_SCHEMA_VERSION,),
             )
+            # M1: fail-closed holds audit gap protection!
+            # When migrating an existing non-empty DB that did not previously have verified
+            # holds audit status, mark holds_audit_status='pending_audit' so check-hold
+            # returns exit 10 (blocked=true, uncertain=true) until legacy holds across
+            # claims/decisions/tasks are audited/promoted and confirmed via verify-holds-audit.
+            existing_audit = meta.get("holds_audit_status")
+            had_existing_objects = (
+                conn.execute("SELECT COUNT(*) FROM objects").fetchone()[0] > 0
+            )
+            if existing_audit == "verified":
+                new_audit_status = "verified"
+            elif ("holds" in missing or not existing_audit) and had_existing_objects:
+                new_audit_status = "pending_audit"
+            else:
+                new_audit_status = "verified"
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES ('holds_audit_status', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (new_audit_status,),
+            )
             try:
                 cur_num = int(cur_schema)
             except ValueError:
@@ -6643,6 +7554,7 @@ def cmd_migrate(args: argparse.Namespace) -> None:
                             "preserved_extra_tables": extra_tables,
                             "prior_schema_version": cur_schema,
                             "new_schema_version": new_schema,
+                            "holds_audit_status": new_audit_status,
                         },
                         ensure_ascii=False,
                     ),
@@ -6663,6 +7575,7 @@ def cmd_migrate(args: argparse.Namespace) -> None:
                 "prior_schema_version": cur_schema,
                 "new_schema_version": new_schema,
                 "governance_schema_version": GOVERNANCE_SCHEMA_VERSION,
+                "holds_audit_status": new_audit_status,
                 "tables_created": missing,
                 "columns_added": added_cols_report,
                 "preserved_extra_tables": extra_tables,
@@ -6672,6 +7585,215 @@ def cmd_migrate(args: argparse.Namespace) -> None:
             ensure_ascii=False,
         )
         sys.stdout.write("\n")
+    finally:
+        conn.close()
+
+
+def _scan_unpromoted_legacy_hold_candidates(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    """Scan active claims, decisions, tasks, and policies for probable unpromoted stops (M1)."""
+    promoted: Set[int] = set()
+    if _has_table(conn, "holds"):
+        promoted = {
+            int(r[0])
+            for r in conn.execute(
+                "SELECT source_object_id FROM holds WHERE source_object_id IS NOT NULL"
+            ).fetchall()
+        }
+    candidates: List[Dict[str, Any]] = []
+    for otype, sql in (
+        (
+            "claim",
+            f"SELECT c.object_id, c.claim_type, c.statement, c.recorded_at FROM claims c "
+            f"WHERE c.status='active' AND {_live_sql('c')} ORDER BY c.recorded_at DESC, c.id DESC",
+        ),
+        (
+            "decision",
+            f"SELECT d.object_id, d.title, d.decision_text, COALESCE(d.decided_at, d.created_at) FROM decisions d "
+            f"WHERE d.status='active' AND {_live_sql('d')} ORDER BY 4 DESC, d.id DESC",
+        ),
+        (
+            "task",
+            "SELECT t.object_id, t.title, t.summary, COALESCE(t.opened_at, t.created_at) FROM tasks t "
+            "WHERE t.status IN ('open','in_progress','blocked') ORDER BY 4 DESC, t.id DESC",
+        ),
+    ):
+        for oid, sub, body, ts_val in conn.execute(sql).fetchall():
+            if int(oid) in promoted:
+                continue
+            combined = f"{sub}\n{body}"
+            if _LEGACY_HOLD_SCAN_RE.search(combined) and (
+                _is_legacy_owner_quoted_claim(combined) or _LEGACY_OWNER_QUOTE_HEADER_RE.search(combined)
+            ):
+                candidates.append(
+                    {
+                        "object_id": int(oid),
+                        "object_type": otype,
+                        "label": str(sub or "")[:120],
+                        "recorded_at": int(ts_val or 0),
+                    }
+                )
+    return candidates
+
+
+def cmd_verify_holds_audit(args: argparse.Namespace) -> None:
+    """Audit unpromoted legacy stops across claims/decisions/tasks and mark holds_audit_status='verified' (M1)."""
+    conn = connect(resolve_db_path(), need_vec=False)
+    try:
+        _ensure_governance_tables(conn, "verify-holds-audit")
+        candidates = _scan_unpromoted_legacy_hold_candidates(conn)
+        active_holds = _active_holds(conn)
+        cur_status = _holds_audit_status(conn)
+        if getattr(args, "dry_run", False):
+            json.dump(
+                {
+                    "ok": True,
+                    "dry_run": True,
+                    "current_holds_audit_status": cur_status,
+                    "active_holds_count": len(active_holds),
+                    "unpromoted_candidates_count": len(candidates),
+                    "unpromoted_candidates": candidates,
+                },
+                sys.stdout,
+                ensure_ascii=False,
+            )
+            sys.stdout.write("\n")
+            return
+        note = (getattr(args, "note", "") or "").strip()
+        if not note:
+            die("verify-holds-audit requires --note summarizing the audit of legacy stops", where="verify-holds-audit", code=2)
+        if candidates and not getattr(args, "confirm_no_missing_holds", False):
+            die(
+                f"holds audit blocked: found {len(candidates)} unpromoted legacy stop candidate(s) "
+                f"(ids: {[c['object_id'] for c in candidates]}); promote active stops with "
+                "`promote-legacy-hold --source-id <id>` or pass --confirm-no-missing-holds if verified inactive",
+                where="verify-holds-audit",
+                code=3,
+            )
+        ts = now_utc()
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES ('holds_audit_status', 'verified') "
+            "ON CONFLICT(key) DO UPDATE SET value = 'verified'"
+        )
+        conn.execute(
+            "INSERT INTO migration_log(phase, status, started_at, finished_at, counts_json, notes) "
+            "VALUES ('holds_audit', 'done', ?, ?, ?, ?)",
+            (
+                ts,
+                ts,
+                json.dumps(
+                    {
+                        "active_holds_count": len(active_holds),
+                        "reviewed_unpromoted_candidates": [c["object_id"] for c in candidates],
+                    },
+                    ensure_ascii=False,
+                ),
+                note,
+            ),
+        )
+        conn.execute("COMMIT")
+        json.dump(
+            {
+                "ok": True,
+                "holds_audit_status": "verified",
+                "active_holds_count": len(active_holds),
+                "unpromoted_candidates_count": len(candidates),
+            },
+            sys.stdout,
+            ensure_ascii=False,
+        )
+        sys.stdout.write("\n")
+    except BaseException:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def cmd_verify_session_log(args: argparse.Namespace) -> None:
+    """Verify an existing stored record (approval:N, hold:N, utterance:N, or object_id)
+    directly against a trusted owner session JSONL transcript (Owner Condition #5)."""
+    conn = connect(resolve_db_path(), need_vec=False)
+    try:
+        _ensure_governance_tables(conn, "verify-session-log")
+        raw_id = str(args.id).strip()
+        log_path = (args.session_log or "").strip()
+        ts = now_utc()
+
+        if raw_id.lower().startswith("approval:"):
+            aid = int(raw_id.split(":", 1)[1])
+            row = conn.execute(
+                "SELECT owner_answer_verbatim FROM approvals WHERE id = ?", (aid,)
+            ).fetchone()
+            if not row:
+                die(f"approval {aid} not found", where="verify-session-log", code=2)
+            sver = _verify_session_log(log_path, str(row[0] or ""), where="verify-session-log")
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE approvals SET verification_level='verified', verified_at=?, session_log_ref=?, updated_at=? WHERE id=?",
+                (ts, sver["session_log_ref"], ts, aid),
+            )
+            conn.execute("COMMIT")
+            json.dump({"ok": True, "target": f"approval:{aid}", **sver}, sys.stdout, ensure_ascii=False)
+            sys.stdout.write("\n")
+            return
+
+        if raw_id.lower().startswith("hold:"):
+            hid = int(raw_id.split(":", 1)[1])
+            row = conn.execute("SELECT verbatim_text FROM holds WHERE id = ?", (hid,)).fetchone()
+            if not row:
+                die(f"hold {hid} not found", where="verify-session-log", code=2)
+            sver = _verify_session_log(log_path, str(row[0] or ""), where="verify-session-log")
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE holds SET verification_level='verified', verified_at=?, session_log_ref=?, updated_at=? WHERE id=?",
+                (ts, sver["session_log_ref"], ts, hid),
+            )
+            conn.execute("COMMIT")
+            json.dump({"ok": True, "target": f"hold:{hid}", **sver}, sys.stdout, ensure_ascii=False)
+            sys.stdout.write("\n")
+            return
+
+        if raw_id.lower().startswith("utterance:"):
+            uid = int(raw_id.split(":", 1)[1])
+            row = conn.execute("SELECT full_verbatim FROM owner_utterances WHERE id = ?", (uid,)).fetchone()
+            if not row:
+                die(f"utterance {uid} not found", where="verify-session-log", code=2)
+            sver = _verify_session_log(log_path, str(row[0] or ""), where="verify-session-log")
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE owner_utterances SET verification_level='verified', verified_at=?, session_log_ref=?, updated_at=? WHERE id=?",
+                (ts, sver["session_log_ref"], ts, uid),
+            )
+            conn.execute("COMMIT")
+            json.dump({"ok": True, "target": f"utterance:{uid}", **sver}, sys.stdout, ensure_ascii=False)
+            sys.stdout.write("\n")
+            return
+
+        oid = int(raw_id)
+        prow = conn.execute(
+            "SELECT verbatim_text FROM record_provenance WHERE object_id = ?", (oid,)
+        ).fetchone()
+        if not prow or not str(prow[0] or "").strip():
+            die(f"object #{oid} has no provenance verbatim_text", where="verify-session-log", code=2)
+        sver = _verify_session_log(log_path, str(prow[0]), where="verify-session-log")
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "UPDATE record_provenance SET verification_level='verified', verified_at=?, session_log_ref=?, updated_at=? WHERE object_id=?",
+            (ts, sver["session_log_ref"], ts, oid),
+        )
+        conn.execute("COMMIT")
+        json.dump({"ok": True, "object_id": oid, **sver}, sys.stdout, ensure_ascii=False)
+        sys.stdout.write("\n")
+    except BaseException:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         conn.close()
 
@@ -6797,6 +7919,7 @@ def cmd_record_utterance(args: argparse.Namespace) -> None:
         _, _, origin_ref_canon = _parse_origin_ref(origin_id_raw, where="record-utterance")
     verification_level = "declared"
     verified_at: Optional[int] = None
+    session_log_ref = ""
     if getattr(args, "verify_origin", False):
         ver = _verify_origin_record(
             origin_db,
@@ -6810,7 +7933,17 @@ def cmd_record_utterance(args: argparse.Namespace) -> None:
         verified_at = ts
         origin_db = ver["origin_db"]
         origin_ref_canon = ver["origin_ref"]
+    elif (getattr(args, "verify_session_log", "") or "").strip():
+        sver = _verify_session_log(
+            getattr(args, "verify_session_log", ""),
+            verbatim,
+            where="record-utterance",
+        )
+        verification_level = "verified"
+        verified_at = ts
+        session_log_ref = sver["session_log_ref"]
 
+    dedup_key = _compute_utterance_dedup_key(source_ref, verbatim)
     if getattr(args, "dry_run", False):
         json.dump(
             {
@@ -6819,6 +7952,7 @@ def cmd_record_utterance(args: argparse.Namespace) -> None:
                 "type": "owner_utterance",
                 "source_ref": source_ref,
                 "verification_level": verification_level,
+                "session_log_ref": session_log_ref,
                 "length": len(verbatim),
             },
             sys.stdout,
@@ -6829,23 +7963,43 @@ def cmd_record_utterance(args: argparse.Namespace) -> None:
 
     conn = connect(resolve_db_path(), need_vec=False)
     _ensure_governance_tables(conn, "record-utterance")
+    existing_u = conn.execute(
+        "SELECT id, verification_level FROM owner_utterances WHERE dedup_key = ?",
+        (dedup_key,),
+    ).fetchone()
+    if existing_u:
+        json.dump(
+            {
+                "ok": True,
+                "already_recorded": True,
+                "utterance_id": int(existing_u[0]),
+                "utterance_ref": f"utterance:{int(existing_u[0])}",
+                "verification_level": str(existing_u[1]),
+            },
+            sys.stdout,
+            ensure_ascii=False,
+        )
+        sys.stdout.write("\n")
+        return
     try:
         conn.execute("BEGIN IMMEDIATE")
         cur = conn.execute(
             """
             INSERT INTO owner_utterances(
-                actor, source_session, source_ref, full_verbatim, delivered_by,
-                origin_db, origin_ref, verification_level, verified_at,
+                actor, source_session, source_ref, full_verbatim, dedup_key, delivered_by,
+                origin_db, origin_ref, session_log_ref, verification_level, verified_at,
                 recorded_at, created_at, updated_at
-            ) VALUES ('owner',?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES ('owner',?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 (getattr(args, "source_session", "") or "").strip(),
                 source_ref,
                 verbatim,
+                dedup_key,
                 (getattr(args, "delivered_by", "") or "").strip(),
                 origin_db,
                 origin_ref_canon,
+                session_log_ref,
                 verification_level,
                 verified_at,
                 ts,
@@ -6865,6 +8019,7 @@ def cmd_record_utterance(args: argparse.Namespace) -> None:
             "utterance_id": uid,
             "utterance_ref": f"utterance:{uid}",
             "verification_level": verification_level,
+            "session_log_ref": session_log_ref,
         },
         sys.stdout,
         ensure_ascii=False,
@@ -6957,7 +8112,9 @@ def cmd_reclassify_record(args: argparse.Namespace) -> None:
         origin_db=(getattr(args, "origin_db", "") or ""),
         origin_id=getattr(args, "origin_id", None),
         verify_origin=bool(getattr(args, "verify_origin", False)),
+        verify_session_log=(getattr(args, "verify_session_log", "") or ""),
         require_target_mention=True,
+        intent="change_directive",
         where="reclassify-record",
     )
 
@@ -7100,10 +8257,15 @@ def cmd_open_order(args: argparse.Namespace) -> None:
         origin_id_int = onum if okind == "object" else None
     verification_level = "declared"
     verified_at: Optional[int] = None
+    session_log_ref = ""
     if utterance_id is not None:
         conn_u = connect(resolve_db_path(), need_vec=False)
         try:
-            _verify_utterance_binding(conn_u, int(utterance_id), verbatim, where="open-order")
+            uinfo = _verify_utterance_binding(conn_u, int(utterance_id), verbatim, where="open-order")
+            if uinfo.get("verification_level") == "verified":
+                verification_level = "verified"
+                verified_at = ts
+                session_log_ref = uinfo.get("session_log_ref", "")
         finally:
             conn_u.close()
     if args.verify_origin:
@@ -7120,6 +8282,16 @@ def cmd_open_order(args: argparse.Namespace) -> None:
         origin_db = ver["origin_db"]
         origin_id_int = ver["origin_id"]
         origin_ref_canon = ver["origin_ref"]
+    elif (getattr(args, "verify_session_log", "") or "").strip():
+        sver = _verify_session_log(
+            getattr(args, "verify_session_log", ""),
+            verbatim,
+            allow_sentence_split=(utterance_id is not None),
+            where="open-order",
+        )
+        verification_level = "verified"
+        verified_at = ts
+        session_log_ref = sver["session_log_ref"]
 
     items_total = args.items_total
     if items_total is not None and items_total < 1:
@@ -7204,6 +8376,7 @@ def cmd_open_order(args: argparse.Namespace) -> None:
             origin_db=origin_db,
             origin_id=origin_id_int,
             origin_ref=origin_ref_canon,
+            session_log_ref=session_log_ref,
             utterance_id=utterance_id,
             verification_level=verification_level,
             verified_at=verified_at,
@@ -7263,6 +8436,9 @@ def cmd_order_status(args: argparse.Namespace) -> None:
             args.items_done is not None,
             args.items_obsolete is not None,
             getattr(args, "items_cancelled", None) is not None,
+            getattr(args, "done_items", None) is not None,
+            getattr(args, "obsolete_items", None) is not None,
+            getattr(args, "cancelled_items", None) is not None,
             args.items_total is not None,
             args.outcome is not None,
             args.executor is not None,
@@ -7324,16 +8500,55 @@ def cmd_order_status(args: argparse.Namespace) -> None:
                 where="order-status",
                 code=3,
             )
+    new_done_items = _parse_tracked_items(
+        getattr(args, "done_items", None),
+        kind="done",
+        existing_items=cur.get("done_items", []),
+        where="order-status",
+    )
+    new_obs_items = _parse_tracked_items(
+        getattr(args, "obsolete_items", None),
+        kind="obsolete",
+        existing_items=cur.get("obsolete_items", []),
+        where="order-status",
+    )
+    new_canc_items = _parse_tracked_items(
+        getattr(args, "cancelled_items", None),
+        kind="cancelled",
+        existing_items=cur.get("cancelled_items", []),
+        where="order-status",
+    )
+    _validate_tracked_item_sets(
+        done_items=new_done_items,
+        obsolete_items=new_obs_items,
+        cancelled_items=new_canc_items,
+        where="order-status",
+    )
+
     new_total = args.items_total if args.items_total is not None else cur["items_total"]
-    new_done = args.items_done if args.items_done is not None else cur["items_done"]
-    new_obs = args.items_obsolete if args.items_obsolete is not None else cur["items_obsolete"]
+    new_done = (
+        args.items_done
+        if args.items_done is not None
+        else (len(new_done_items) if getattr(args, "done_items", None) is not None else cur["items_done"])
+    )
+    new_obs = (
+        args.items_obsolete
+        if args.items_obsolete is not None
+        else (len(new_obs_items) if getattr(args, "obsolete_items", None) is not None else cur["items_obsolete"])
+    )
     new_canc = (
         args.items_cancelled
         if getattr(args, "items_cancelled", None) is not None
-        else cur.get("items_cancelled", 0)
+        else (len(new_canc_items) if getattr(args, "cancelled_items", None) is not None else cur.get("items_cancelled", 0))
     )
     if new_done < 0 or new_obs < 0 or new_canc < 0:
         die("--items-done, --items-obsolete, and --items-cancelled must be >= 0", where="order-status", code=2)
+    if new_done_items and len(new_done_items) > new_done:
+        die(
+            f"done_items count ({len(new_done_items)}) exceeds items_done ({new_done})",
+            where="order-status",
+            code=2,
+        )
     if new_total is not None and new_done + new_obs + new_canc > new_total:
         die(
             f"items_done ({new_done}) + items_obsolete ({new_obs}) + items_cancelled ({new_canc}) "
@@ -7347,11 +8562,25 @@ def cmd_order_status(args: argparse.Namespace) -> None:
         if getattr(args, "obsolete_reason", None) is not None
         else cur.get("obsolete_reason", "")
     )
-    if new_obs > cur["items_obsolete"] and not (new_obs_reason or new_outcome):
+    # M8: increasing items_obsolete MUST provide structured --obsolete-items (id + objective reason)
+    # matching the exact count, and NEVER accepts pending/waiting work disguised as obsolete!
+    if new_obs > cur["items_obsolete"] or getattr(args, "obsolete_items", None) is not None:
+        if len(new_obs_items) != new_obs:
+            die(
+                f"M8 per-item tracking required: items_obsolete is {new_obs} but --obsolete-items has "
+                f"{len(new_obs_items)} item(s); pass JSON array of {{\"id\":\"...\",\"reason\":\"...\"}} "
+                "documenting each objectively closed item (pending items must stay open)",
+                where="order-status",
+                code=2,
+            )
+        if not new_obs_reason and new_obs_items:
+            new_obs_reason = "; ".join(f"{x['id']}: {x['reason']}" for x in new_obs_items)
+    if new_obs_reason and _PENDING_DISGUISED_AS_OBSOLETE_RE.search(new_obs_reason):
         die(
-            "increasing --items-obsolete requires --obsolete-reason or --outcome explaining why items lost relevance",
+            f"invalid --obsolete-reason '{new_obs_reason}': describes pending/waiting items rather than "
+            "objective external closure",
             where="order-status",
-            code=2,
+            code=3,
         )
     new_canc_reason = (
         (getattr(args, "cancelled_reason", None) or "").strip()
@@ -7361,14 +8590,17 @@ def cmd_order_status(args: argparse.Namespace) -> None:
 
     order_actor = (cur.get("provenance") or {}).get("actor", "agent")
     canc_auth: Optional[Dict[str, Any]] = None
-    if new_canc > cur.get("items_cancelled", 0):
-        if not (new_canc_reason or new_outcome):
+    if new_canc > cur.get("items_cancelled", 0) or getattr(args, "cancelled_items", None) is not None:
+        if new_canc > 0 and len(new_canc_items) != new_canc:
             die(
-                "increasing --items-cancelled requires --cancelled-reason or --outcome",
+                f"per-item tracking required: items_cancelled is {new_canc} but --cancelled-items has "
+                f"{len(new_canc_items)} item(s); pass JSON array of {{\"id\":\"...\",\"reason\":\"...\"}}",
                 where="order-status",
                 code=2,
             )
-        if order_actor == "owner":
+        if not new_canc_reason and new_canc_items:
+            new_canc_reason = "; ".join(f"{x['id']}: {x['reason']}" for x in new_canc_items)
+        if order_actor == "owner" and new_canc > cur.get("items_cancelled", 0):
             if (getattr(args, "actor", None) or "agent").strip() != "owner":
                 die(
                     f"authority violation: cancelling remaining items on owner order #{oid} requires "
@@ -7389,7 +8621,9 @@ def cmd_order_status(args: argparse.Namespace) -> None:
                 origin_db=(getattr(args, "origin_db", "") or ""),
                 origin_id=getattr(args, "origin_id", None),
                 verify_origin=bool(getattr(args, "verify_origin", False)),
+                verify_session_log=(getattr(args, "verify_session_log", "") or ""),
                 require_target_mention=False,
+                intent="change_directive",
                 where="order-status",
             )
 
@@ -7417,8 +8651,9 @@ def cmd_order_status(args: argparse.Namespace) -> None:
             INSERT INTO task_meta(
                 task_object_id, kind, executor, scope, expected_outcome,
                 outcome_summary, items_total, items_done, items_obsolete, items_cancelled,
+                done_items_json, obsolete_items_json, cancelled_items_json,
                 obsolete_reason, cancelled_reason, closed_reason, closed_by, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(task_object_id) DO UPDATE SET
                 executor = excluded.executor,
                 outcome_summary = excluded.outcome_summary,
@@ -7426,6 +8661,9 @@ def cmd_order_status(args: argparse.Namespace) -> None:
                 items_done = excluded.items_done,
                 items_obsolete = excluded.items_obsolete,
                 items_cancelled = excluded.items_cancelled,
+                done_items_json = excluded.done_items_json,
+                obsolete_items_json = excluded.obsolete_items_json,
+                cancelled_items_json = excluded.cancelled_items_json,
                 obsolete_reason = excluded.obsolete_reason,
                 cancelled_reason = excluded.cancelled_reason,
                 closed_reason = CASE WHEN ? THEN '' ELSE task_meta.closed_reason END,
@@ -7443,6 +8681,9 @@ def cmd_order_status(args: argparse.Namespace) -> None:
                 new_done,
                 new_obs,
                 new_canc,
+                json.dumps(new_done_items, ensure_ascii=False),
+                json.dumps(new_obs_items, ensure_ascii=False),
+                json.dumps(new_canc_items, ensure_ascii=False),
                 new_obs_reason,
                 new_canc_reason,
                 "" if reopening else cur["closed_reason"],
@@ -7528,15 +8769,76 @@ def cmd_close_order(args: argparse.Namespace) -> None:
     if not found:
         die(f"operational order #{oid} not found", where="close-order", code=2)
     cur = found[0]
-    final_done = args.items_done if args.items_done is not None else cur["items_done"]
-    final_obs = args.items_obsolete if args.items_obsolete is not None else cur["items_obsolete"]
+    final_done_items = _parse_tracked_items(
+        getattr(args, "done_items", None),
+        kind="done",
+        existing_items=cur.get("done_items", []),
+        where="close-order",
+    )
+    final_obs_items = _parse_tracked_items(
+        getattr(args, "obsolete_items", None),
+        kind="obsolete",
+        existing_items=cur.get("obsolete_items", []),
+        where="close-order",
+    )
+    final_canc_items = _parse_tracked_items(
+        getattr(args, "cancelled_items", None),
+        kind="cancelled",
+        existing_items=cur.get("cancelled_items", []),
+        where="close-order",
+    )
+    _validate_tracked_item_sets(
+        done_items=final_done_items,
+        obsolete_items=final_obs_items,
+        cancelled_items=final_canc_items,
+        where="close-order",
+    )
+
+    final_done = (
+        args.items_done
+        if args.items_done is not None
+        else (len(final_done_items) if getattr(args, "done_items", None) is not None else cur["items_done"])
+    )
+    final_obs = (
+        args.items_obsolete
+        if args.items_obsolete is not None
+        else (len(final_obs_items) if getattr(args, "obsolete_items", None) is not None else cur["items_obsolete"])
+    )
     final_canc = (
         args.items_cancelled
         if getattr(args, "items_cancelled", None) is not None
-        else cur.get("items_cancelled", 0)
+        else (len(final_canc_items) if getattr(args, "cancelled_items", None) is not None else cur.get("items_cancelled", 0))
     )
     if final_done < 0 or final_obs < 0 or final_canc < 0:
         die("--items-done, --items-obsolete, and --items-cancelled must be >= 0", where="close-order", code=2)
+    if final_done_items and len(final_done_items) > final_done:
+        die(
+            f"done_items count ({len(final_done_items)}) exceeds items_done ({final_done})",
+            where="close-order",
+            code=2,
+        )
+    # M8: NEVER silently copy --outcome into obsolete_reason; require structured per-item
+    # obsolete_items matching items_obsolete and reject pending items disguised as obsolete!
+    if final_obs > cur["items_obsolete"] or (final_obs > 0 and len(final_obs_items) != final_obs):
+        if len(final_obs_items) != final_obs:
+            die(
+                f"M8 per-item tracking required: items_obsolete is {final_obs} but obsolete_items has "
+                f"{len(final_obs_items)} item(s); provide --obsolete-items JSON array of "
+                "{{\"id\":\"...\",\"reason\":\"...\"}} with objective closure reasons "
+                "(never disguise pending/waiting items as obsolete)",
+                where="close-order",
+                code=3,
+            )
+    if final_canc > cur.get("items_cancelled", 0) or (final_canc > 0 and len(final_canc_items) != final_canc):
+        if len(final_canc_items) != final_canc:
+            die(
+                f"per-item tracking required: items_cancelled is {final_canc} but cancelled_items has "
+                f"{len(final_canc_items)} item(s); provide --cancelled-items JSON array of "
+                "{{\"id\":\"...\",\"reason\":\"...\"}}",
+                where="close-order",
+                code=3,
+            )
+
     total = cur["items_total"]
     if total is not None:
         if final_done + final_obs + final_canc > total:
@@ -7580,16 +8882,24 @@ def cmd_close_order(args: argparse.Namespace) -> None:
             origin_db=(getattr(args, "origin_db", "") or ""),
             origin_id=getattr(args, "origin_id", None),
             verify_origin=bool(getattr(args, "verify_origin", False)),
+            verify_session_log=(getattr(args, "verify_session_log", "") or ""),
             require_target_mention=False,
+            intent="change_directive",
             where="close-order",
         )
 
     obs_reason = (getattr(args, "obsolete_reason", None) or "").strip() or cur.get("obsolete_reason", "")
+    if not obs_reason and final_obs_items:
+        obs_reason = "; ".join(f"{x['id']}: {x['reason']}" for x in final_obs_items)
+    if obs_reason and _PENDING_DISGUISED_AS_OBSOLETE_RE.search(obs_reason):
+        die(
+            f"invalid --obsolete-reason '{obs_reason}': pending/waiting items cannot be marked obsolete",
+            where="close-order",
+            code=3,
+        )
     canc_reason = (getattr(args, "cancelled_reason", None) or "").strip() or cur.get("cancelled_reason", "")
-    if final_obs > cur["items_obsolete"] and not obs_reason:
-        obs_reason = outcome
-    if (args.status == "cancelled" or final_canc > cur.get("items_cancelled", 0)) and not canc_reason:
-        canc_reason = outcome
+    if not canc_reason and final_canc_items:
+        canc_reason = "; ".join(f"{x['id']}: {x['reason']}" for x in final_canc_items)
 
     ts = now_utc()
     archived_decisions: List[int] = []
@@ -7609,13 +8919,17 @@ def cmd_close_order(args: argparse.Namespace) -> None:
             INSERT INTO task_meta(
                 task_object_id, kind, executor, scope, expected_outcome,
                 outcome_summary, items_total, items_done, items_obsolete, items_cancelled,
+                done_items_json, obsolete_items_json, cancelled_items_json,
                 obsolete_reason, cancelled_reason, closed_reason, closed_by, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(task_object_id) DO UPDATE SET
                 outcome_summary = excluded.outcome_summary,
                 items_done = excluded.items_done,
                 items_obsolete = excluded.items_obsolete,
                 items_cancelled = excluded.items_cancelled,
+                done_items_json = excluded.done_items_json,
+                obsolete_items_json = excluded.obsolete_items_json,
+                cancelled_items_json = excluded.cancelled_items_json,
                 obsolete_reason = excluded.obsolete_reason,
                 cancelled_reason = excluded.cancelled_reason,
                 closed_reason = excluded.closed_reason,
@@ -7633,6 +8947,9 @@ def cmd_close_order(args: argparse.Namespace) -> None:
                 final_done,
                 final_obs,
                 final_canc,
+                json.dumps(final_done_items, ensure_ascii=False),
+                json.dumps(final_obs_items, ensure_ascii=False),
+                json.dumps(final_canc_items, ensure_ascii=False),
                 obs_reason,
                 canc_reason,
                 outcome,
@@ -7719,11 +9036,16 @@ def cmd_set_hold(args: argparse.Namespace) -> None:
         origin_id_int = onum if okind == "object" else None
     verification_level = "declared"
     verified_at: Optional[int] = None
+    session_log_ref = ""
 
     if utterance_id is not None:
         conn_u = connect(resolve_db_path(), need_vec=False)
         try:
-            _verify_utterance_binding(conn_u, int(utterance_id), verbatim, where="set-hold")
+            uinfo = _verify_utterance_binding(conn_u, int(utterance_id), verbatim, where="set-hold")
+            if uinfo.get("verification_level") == "verified":
+                verification_level = "verified"
+                verified_at = ts
+                session_log_ref = uinfo.get("session_log_ref", "")
         finally:
             conn_u.close()
     if args.verify_origin:
@@ -7740,6 +9062,16 @@ def cmd_set_hold(args: argparse.Namespace) -> None:
         origin_db = ver["origin_db"]
         origin_id_int = ver["origin_id"]
         origin_ref_canon = ver["origin_ref"]
+    elif (getattr(args, "verify_session_log", "") or "").strip():
+        sver = _verify_session_log(
+            getattr(args, "verify_session_log", ""),
+            verbatim,
+            allow_sentence_split=(utterance_id is not None),
+            where="set-hold",
+        )
+        verification_level = "verified"
+        verified_at = ts
+        session_log_ref = sver["session_log_ref"]
 
     project = (args.project or target_repo_root().name).strip()
     release_cond = (args.release_condition or "explicit_owner_release").strip()
@@ -7755,6 +9087,7 @@ def cmd_set_hold(args: argparse.Namespace) -> None:
                 "release_condition": release_cond,
                 "valid_until": args.valid_until,
                 "verification_level": verification_level,
+                "session_log_ref": session_log_ref,
             },
             sys.stdout,
             ensure_ascii=False,
@@ -7771,9 +9104,9 @@ def cmd_set_hold(args: argparse.Namespace) -> None:
             INSERT INTO holds(
                 source_object_id, project, operations_json, reason, verbatim_text,
                 release_condition, valid_until, status, actor, source_ref,
-                origin_db, origin_id, origin_ref, utterance_id,
+                origin_db, origin_id, origin_ref, session_log_ref, utterance_id,
                 verification_level, verified_at, started_at, created_at, updated_at
-            ) VALUES (?,?,?,?,?,?,?,'active',?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES (?,?,?,?,?,?,?,'active',?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 args.source_object_id,
@@ -7788,6 +9121,7 @@ def cmd_set_hold(args: argparse.Namespace) -> None:
                 origin_db,
                 origin_id_int,
                 origin_ref_canon,
+                session_log_ref,
                 utterance_id,
                 verification_level,
                 verified_at,
@@ -7813,6 +9147,7 @@ def cmd_set_hold(args: argparse.Namespace) -> None:
             "release_condition": release_cond,
             "valid_until": args.valid_until,
             "verification_level": verification_level,
+            "session_log_ref": session_log_ref,
         },
         sys.stdout,
         ensure_ascii=False,
@@ -7821,9 +9156,18 @@ def cmd_set_hold(args: argparse.Namespace) -> None:
 
 
 def cmd_promote_legacy_hold(args: argparse.Namespace) -> None:
-    """Explicitly promote a pre-governance historical stop claim (e.g. #427 in orchestrator,
-    #603 in freelance) into the `holds` table while verifying exact owner verbatim quotes."""
-    claim_oid = int(args.claim_id)
+    """Explicitly promote a pre-governance historical stop stored as a claim, decision,
+    or open task (M1: e.g. #427 in orchestrator, #603 in freelance, #6823 decision in
+    videomaker_app) into the `holds` table while preserving original object type, quote,
+    and provenance. Idempotent: repeating promotion of the same record returns the
+    existing hold without duplicates."""
+    raw_sid = getattr(args, "source_id", None)
+    raw_cid = getattr(args, "claim_id", None)
+    if raw_sid is None and raw_cid is None:
+        die("promote-legacy-hold requires --source-id OBJECT_ID (or legacy alias --claim-id)", where="promote-legacy-hold", code=2)
+    if raw_sid is not None and raw_cid is not None and int(raw_sid) != int(raw_cid):
+        die("--source-id and --claim-id cannot differ", where="promote-legacy-hold", code=2)
+    source_oid = int(raw_sid if raw_sid is not None else raw_cid)
     reason = (args.reason or "").strip()
     verbatim = (args.verbatim or "").strip()
     if not (reason and verbatim):
@@ -7832,48 +9176,124 @@ def cmd_promote_legacy_hold(args: argparse.Namespace) -> None:
 
     conn = connect(resolve_db_path(), need_vec=False)
     _ensure_governance_tables(conn, "promote-legacy-hold")
-    row = conn.execute(
-        "SELECT c.claim_type, c.statement, c.status, c.recorded_at FROM claims c WHERE c.object_id = ?",
-        (claim_oid,),
+    obj_row = conn.execute(
+        "SELECT object_type, created_at FROM objects WHERE id = ?", (source_oid,)
     ).fetchone()
-    if not row:
-        die(f"claim #{claim_oid} not found", where="promote-legacy-hold", code=2)
-    ctype, stmt, cstatus, crec_at = str(row[0]), str(row[1] or ""), str(row[2]), int(row[3] or 0)
-    if cstatus != "active":
-        die(f"claim #{claim_oid} is not active (status={cstatus})", where="promote-legacy-hold", code=3)
+    if not obj_row:
+        die(f"object #{source_oid} not found", where="promote-legacy-hold", code=2)
+    otype, obj_created = str(obj_row[0]), int(obj_row[1] or 0)
+    if otype not in ("claim", "decision", "task"):
+        die(
+            f"promote-legacy-hold supports claim, decision, or task records (got #{source_oid} of type '{otype}')",
+            where="promote-legacy-hold",
+            code=2,
+        )
 
-    # Reject any non-legacy agent/megaorchestrator claim: cannot forge a legacy hold after migration!
+    # Reject any post-migration agent/megaorchestrator record: cannot forge a legacy hold after migration!
     prow = conn.execute(
         "SELECT actor, verification_level FROM record_provenance WHERE object_id = ?",
-        (claim_oid,),
+        (source_oid,),
     ).fetchone()
     if prow and str(prow[0]) in ("agent", "megaorchestrator"):
         die(
-            f"authority violation: claim #{claim_oid} has provenance actor={prow[0]} and is not a legacy owner stop",
-            where="promote-legacy-hold",
-            code=3,
-        )
-    if ctype != "rule" and not _is_legacy_owner_quoted_claim(stmt):
-        die(
-            f"authority violation: claim #{claim_oid} ({ctype}) does not contain an explicit verbatim owner quote («...»)",
-            where="promote-legacy-hold",
-            code=3,
-        )
-    quote_sources = [m.group(1) for m in _GUILLEMET_RE.finditer(stmt)] + [stmt]
-    if not _verbatim_matches_source(verbatim, quote_sources):
-        die(
-            f"authority violation: --verbatim does not match the exact quoted owner words in claim #{claim_oid}",
+            f"authority violation: {otype} #{source_oid} has provenance actor={prow[0]} and is not a legacy owner stop",
             where="promote-legacy-hold",
             code=3,
         )
 
+    source_text = ""
+    rec_ts = obj_created
+    sub_type = otype
+    if otype == "claim":
+        row = conn.execute(
+            "SELECT claim_type, statement, status, recorded_at FROM claims WHERE object_id = ?",
+            (source_oid,),
+        ).fetchone()
+        if not row:
+            die(f"claim #{source_oid} not found", where="promote-legacy-hold", code=2)
+        sub_type, source_text, cstatus, rec_ts = str(row[0]), str(row[1] or ""), str(row[2]), int(row[3] or obj_created)
+        if cstatus != "active":
+            die(f"claim #{source_oid} is not active (status={cstatus})", where="promote-legacy-hold", code=3)
+        if sub_type != "rule" and not _is_legacy_owner_quoted_claim(source_text):
+            die(
+                f"authority violation: claim #{source_oid} ({sub_type}) does not contain an explicit verbatim owner quote («...»)",
+                where="promote-legacy-hold",
+                code=3,
+            )
+    elif otype == "decision":
+        row = conn.execute(
+            "SELECT title, summary, decision_text, status, COALESCE(decided_at, created_at) FROM decisions WHERE object_id = ?",
+            (source_oid,),
+        ).fetchone()
+        if not row:
+            die(f"decision #{source_oid} not found", where="promote-legacy-hold", code=2)
+        _dt, _ds, dtext, dstatus, rec_ts = str(row[0] or ""), str(row[1] or ""), str(row[2] or ""), str(row[3]), int(row[4] or obj_created)
+        if dstatus != "active":
+            die(f"decision #{source_oid} is not active (status={dstatus})", where="promote-legacy-hold", code=3)
+        source_text = dtext
+        if not _is_legacy_owner_quoted_claim(source_text):
+            die(
+                f"authority violation: decision #{source_oid} does not contain an explicit verbatim owner quote («...»)",
+                where="promote-legacy-hold",
+                code=3,
+            )
+    elif otype == "task":
+        row = conn.execute(
+            "SELECT title, summary, status, COALESCE(opened_at, created_at) FROM tasks WHERE object_id = ?",
+            (source_oid,),
+        ).fetchone()
+        if not row:
+            die(f"task #{source_oid} not found", where="promote-legacy-hold", code=2)
+        _tt, tsum, tstatus, rec_ts = str(row[0] or ""), str(row[1] or ""), str(row[2]), int(row[3] or obj_created)
+        if tstatus not in ("open", "in_progress", "blocked"):
+            die(f"task #{source_oid} is not open/active (status={tstatus})", where="promote-legacy-hold", code=3)
+        source_text = tsum
+        if not (_is_legacy_owner_quoted_claim(source_text) or (prow and str(prow[0]) == "owner")):
+            die(
+                f"authority violation: task #{source_oid} is not an owner task and does not contain an explicit verbatim owner quote («...»)",
+                where="promote-legacy-hold",
+                code=3,
+            )
+
+    if not _verbatim_matches_source(verbatim, [source_text], allow_sentence_split=False, allow_individual_quotes=True):
+        die(
+            f"authority violation: --verbatim does not match the exact quoted owner words in {otype} #{source_oid}",
+            where="promote-legacy-hold",
+            code=3,
+        )
+
+    project = (args.project or target_repo_root().name).strip()
     existing_hold = conn.execute(
-        "SELECT id, status FROM holds WHERE source_object_id = ? AND status = 'active'",
-        (claim_oid,),
+        "SELECT id, project, operations_json, verification_level, origin_ref FROM holds "
+        "WHERE source_object_id = ? AND status = 'active'",
+        (source_oid,),
     ).fetchone()
     if existing_hold:
+        ex_id, ex_proj, ex_ops_json, ex_vlevel, ex_oref = existing_hold
+        ex_ops = json.loads(ex_ops_json or '["all"]')
+        if str(ex_proj).strip().lower() == project.lower() and sorted(ex_ops) == sorted(ops):
+            json.dump(
+                {
+                    "ok": True,
+                    "already_promoted": True,
+                    "hold_id": int(ex_id),
+                    "promoted_source_id": source_oid,
+                    "promoted_claim_id": source_oid,
+                    "promoted_source_type": otype,
+                    "project": str(ex_proj),
+                    "operations": ex_ops,
+                    "status": "active",
+                    "verification_level": str(ex_vlevel),
+                    "origin_ref": str(ex_oref or ""),
+                },
+                sys.stdout,
+                ensure_ascii=False,
+            )
+            sys.stdout.write("\n")
+            return
         die(
-            f"active hold:{existing_hold[0]} already exists for legacy claim #{claim_oid}",
+            f"active hold:{ex_id} already exists for {otype} #{source_oid} with different scope "
+            f"(project={ex_proj}, operations={ex_ops})",
             where="promote-legacy-hold",
             code=3,
         )
@@ -7903,14 +9323,16 @@ def cmd_promote_legacy_hold(args: argparse.Namespace) -> None:
         origin_id_int = ver["origin_id"]
         origin_ref_canon = ver["origin_ref"]
 
-    project = (args.project or target_repo_root().name).strip()
     release_cond = (args.release_condition or "explicit_owner_release").strip()
+    source_ref_val = (args.source_ref or f"legacy-{otype}:#{source_oid}").strip()
     if getattr(args, "dry_run", False):
         json.dump(
             {
                 "ok": True,
                 "dry_run": True,
-                "claim_id": claim_oid,
+                "source_id": source_oid,
+                "claim_id": source_oid,
+                "source_type": otype,
                 "project": project,
                 "operations": ops,
                 "verification_level": verification_level,
@@ -7926,9 +9348,9 @@ def cmd_promote_legacy_hold(args: argparse.Namespace) -> None:
         conn.execute("BEGIN IMMEDIATE")
         _record_provenance(
             conn,
-            claim_oid,
+            source_oid,
             actor="owner",
-            source_ref=(args.source_ref or f"legacy-claim:#{claim_oid}").strip(),
+            source_ref=source_ref_val,
             verbatim_text=verbatim,
             scope=project,
             origin_db=origin_db,
@@ -7948,20 +9370,20 @@ def cmd_promote_legacy_hold(args: argparse.Namespace) -> None:
             ) VALUES (?,?,?,?,?,?,?,'active','owner',?,?,?,?,?,?,?,?,?)
             """,
             (
-                claim_oid,
+                source_oid,
                 project,
                 json.dumps(ops, ensure_ascii=False),
                 reason,
                 verbatim,
                 release_cond,
                 args.valid_until,
-                (args.source_ref or f"legacy-claim:#{claim_oid}").strip(),
+                source_ref_val,
                 origin_db,
                 origin_id_int,
                 origin_ref_canon,
                 verification_level,
                 verified_at,
-                crec_at or ts,
+                rec_ts or ts,
                 ts,
                 ts,
             ),
@@ -7975,8 +9397,11 @@ def cmd_promote_legacy_hold(args: argparse.Namespace) -> None:
     json.dump(
         {
             "ok": True,
+            "already_promoted": False,
             "hold_id": hold_id,
-            "promoted_claim_id": claim_oid,
+            "promoted_source_id": source_oid,
+            "promoted_claim_id": source_oid,
+            "promoted_source_type": otype,
             "project": project,
             "operations": ops,
             "status": "active",
@@ -7993,8 +9418,10 @@ def cmd_check_hold(args: argparse.Namespace) -> None:
     """Fail-closed local offline check for active holds (pure SQL, zero API calls).
 
     Validates --operation against VALID_HOLD_OPERATIONS. Fails CLOSED (blocked=true,
-    uncertain=true, exit 10) if the DB is unmigrated (holds table missing) or has an
-    active matching hold for the project or global scope."""
+    uncertain=true, exit 10) if:
+      - the DB is unmigrated (holds table missing), OR
+      - holds_audit_status == 'pending_audit' (M1: gap between migrate and hold promotion), OR
+      - an active hold matches the project (or global scope) and operation."""
     op = _validate_operations(args.operation or "all", allow_multiple=False, where="check-hold")[0]
     conn = connect(resolve_db_path(), need_vec=False)
     migrated = _has_table(conn, "holds")
@@ -8006,6 +9433,7 @@ def cmd_check_hold(args: argparse.Namespace) -> None:
                 "blocked": True,
                 "migrated": False,
                 "uncertain": True,
+                "holds_audit_status": "unmigrated",
                 "operation": op,
                 "project": proj,
                 "count": 0,
@@ -8023,7 +9451,34 @@ def cmd_check_hold(args: argparse.Namespace) -> None:
             raise SystemExit(HOLD_BLOCKED_EXIT_CODE)
         return
 
+    audit_status = _holds_audit_status(conn)
     holds = _active_holds(conn, operation=op, project=proj)
+    if audit_status != "verified":
+        json.dump(
+            {
+                "ok": False,
+                "blocked": True,
+                "migrated": True,
+                "uncertain": True,
+                "holds_audit_status": audit_status,
+                "operation": op,
+                "project": proj,
+                "count": len(holds),
+                "active_holds": holds,
+                "error": (
+                    f"legacy holds audit pending (holds_audit_status={audit_status}): fail-closed block "
+                    "between migrate and holds audit; promote active legacy stops across claims/decisions/tasks "
+                    "and confirm with `memgraph verify-holds-audit`"
+                ),
+            },
+            sys.stdout,
+            ensure_ascii=False,
+        )
+        sys.stdout.write("\n")
+        if not args.no_exit_code:
+            raise SystemExit(HOLD_BLOCKED_EXIT_CODE)
+        return
+
     blocked = bool(holds)
     json.dump(
         {
@@ -8031,6 +9486,7 @@ def cmd_check_hold(args: argparse.Namespace) -> None:
             "blocked": blocked,
             "migrated": True,
             "uncertain": False,
+            "holds_audit_status": audit_status,
             "operation": op,
             "project": proj,
             "count": len(holds),
@@ -8057,11 +9513,16 @@ def cmd_list_holds(args: argparse.Namespace) -> None:
 
 
 def cmd_lift_hold(args: argparse.Namespace) -> None:
-    """Lift an active hold. Never auto-assigns --actor owner.
+    """Lift an active hold fully or partially (--operations). Never auto-assigns --actor owner.
 
+    M2 + Owner Condition #5:
     Lifting any owner-set hold (or explicit_owner_release hold) requires explicit
-    `--actor owner` AND verifiable newer active owner release authorization
-    (`--approval-id`, `--release-record-id`, or `--origin-db` + `--origin-id` + `--verify-origin`)."""
+    `--actor owner` AND externally verified STRICTLY NEWER owner release authorization
+    for that exact project/hold/operations (verified `--approval-id` with action
+    lift_hold/resume_project, `--verify-session-log <transcript.jsonl>`, or
+    `--origin-db` + `--origin-id` + `--verify-origin` pointing to a verified lift approval
+    or already-lifted hold — NEVER a general policy like #430, the stop record itself,
+    a same-timestamp text, a self-declared local record, or a repeat-stop phrase)."""
     reason = (args.reason or "").strip()
     verbatim = (args.verbatim or "").strip()
     if not (reason and verbatim):
@@ -8070,33 +9531,60 @@ def cmd_lift_hold(args: argparse.Namespace) -> None:
     conn = connect(resolve_db_path(), need_vec=False)
     _ensure_governance_tables(conn, "lift-hold")
     hid = int(args.id)
+    hcols = _table_columns(conn, "holds")
+    pl_expr = "partial_lifts_json" if "partial_lifts_json" in hcols else "'[]'"
     row = conn.execute(
-        "SELECT status, actor, project, release_condition, started_at, origin_db, source_object_id "
-        "FROM holds WHERE id = ?",
+        f"SELECT status, actor, project, operations_json, release_condition, started_at, "
+        f"origin_db, source_object_id, {pl_expr} FROM holds WHERE id = ?",
         (hid,),
     ).fetchone()
     if not row:
         die(f"hold #{hid} not found", where="lift-hold", code=2)
-    h_status, h_actor, h_proj, h_rel_cond, h_started, h_origin_db, h_source_oid = row
+    h_status, h_actor, h_proj, h_ops_json, h_rel_cond, h_started, h_origin_db, h_source_oid, h_pl_json = row
     if str(h_status) != "active":
         die(f"hold #{hid} is not active (status={h_status})", where="lift-hold", code=2)
+
+    cur_ops = [str(x).strip().lower() for x in json.loads(h_ops_json or '["all"]')]
+    raw_lift_ops = (getattr(args, "operations", "") or "").strip()
+    if raw_lift_ops:
+        lift_ops = _validate_operations(raw_lift_ops, allow_multiple=True, where="lift-hold")
+    else:
+        lift_ops = list(cur_ops)
+
+    # Compute remaining operations after lift (supports partial lift!)
+    if "all" in lift_ops:
+        remaining_ops: List[str] = []
+        effective_lifted_ops = list(cur_ops)
+    else:
+        expanded_cur = list(CONCRETE_HOLD_OPERATIONS) if "all" in cur_ops else list(cur_ops)
+        unknown_to_hold = [op for op in lift_ops if op not in expanded_cur]
+        if unknown_to_hold:
+            die(
+                f"lift-hold --operations {unknown_to_hold} are not active on hold #{hid} (current={cur_ops})",
+                where="lift-hold",
+                code=2,
+            )
+        remaining_ops = [op for op in expanded_cur if op not in lift_ops]
+        effective_lifted_ops = list(lift_ops)
+    is_partial = len(remaining_ops) > 0
 
     requires_owner = (str(h_actor) == "owner") or (str(h_rel_cond) == "explicit_owner_release")
     auth_info: Optional[Dict[str, Any]] = None
     if requires_owner:
         if actor != "owner":
             die(
-                f"authority violation: hold #{hid} requires explicit --actor owner and verifiable newer "
-                "owner release authorization (default actor is 'agent')",
+                f"authority violation: hold #{hid} requires explicit --actor owner and externally verified "
+                "strictly newer owner release authorization (default actor is 'agent')",
                 where="lift-hold",
                 code=3,
             )
+        _check_intent_text(verbatim, intent="lift_hold", where="lift-hold")
         auth_id = getattr(args, "release_record_id", None) or getattr(args, "auth_id", None)
         if auth_id is not None and h_source_oid is not None:
             akind, anum, _ = _parse_origin_ref(auth_id, where="lift-hold")
             if akind == "object" and anum == int(h_source_oid):
                 die(
-                    f"authority violation: hold #{hid}'s own stop claim #{h_source_oid} cannot authorize lifting it",
+                    f"authority violation: hold #{hid}'s own stop record #{h_source_oid} cannot authorize lifting it",
                     where="lift-hold",
                     code=3,
                 )
@@ -8113,8 +9601,12 @@ def cmd_lift_hold(args: argparse.Namespace) -> None:
             origin_db=(getattr(args, "origin_db", "") or ""),
             origin_id=getattr(args, "origin_id", None),
             verify_origin=bool(getattr(args, "verify_origin", False)),
+            verify_session_log=(getattr(args, "verify_session_log", "") or ""),
             require_target_mention=False,
             require_origin_match_db=str(h_origin_db or ""),
+            strict_after=True,
+            intent="lift_hold",
+            requested_ops=effective_lifted_ops,
             where="lift-hold",
         )
     elif actor not in ("owner", "megaorchestrator"):
@@ -8131,6 +9623,9 @@ def cmd_lift_hold(args: argparse.Namespace) -> None:
                 "dry_run": True,
                 "hold_id": hid,
                 "would_lift": True,
+                "partial_lift": is_partial,
+                "lifted_operations": effective_lifted_ops,
+                "remaining_operations": remaining_ops,
                 "actor": actor,
                 "authorization": auth_info["mode"] if auth_info else actor,
             },
@@ -8145,28 +9640,59 @@ def cmd_lift_hold(args: argparse.Namespace) -> None:
         conn.execute("BEGIN IMMEDIATE")
         if auth_info is not None:
             _consume_auth_approval_in_tx(
-                conn, auth_info, note=f"lifted hold:{hid}: {reason}", ts=ts, by="lift-hold"
+                conn,
+                auth_info,
+                note=f"{'partially lifted' if is_partial else 'lifted'} hold:{hid} ({','.join(effective_lifted_ops)}): {reason}",
+                ts=ts,
+                by="lift-hold",
             )
-        conn.execute(
-            """
-            UPDATE holds
-            SET status='lifted', lifted_at=?, lifted_reason=?, lifted_verbatim=?,
-                lifted_source_ref=?, lifted_origin_db=?, lifted_origin_ref=?,
-                lifted_by_approval_id=?, updated_at=?
-            WHERE id=? AND status='active'
-            """,
-            (
-                ts,
-                reason,
-                verbatim,
-                (args.source_ref or (auth_info.get("origin_ref", "") if auth_info else "")).strip(),
-                (auth_info.get("origin_db", "") if auth_info else ""),
-                (auth_info.get("origin_ref", "") if auth_info else ""),
-                auth_info.get("approval_id") if auth_info else None,
-                ts,
-                hid,
-            ),
-        )
+        if is_partial:
+            plifts = json.loads(h_pl_json or "[]")
+            plifts.append(
+                {
+                    "lifted_at": ts,
+                    "lifted_operations": effective_lifted_ops,
+                    "remaining_operations": remaining_ops,
+                    "reason": reason,
+                    "verbatim": verbatim,
+                    "source_ref": (args.source_ref or (auth_info.get("origin_ref", "") if auth_info else "")).strip(),
+                    "approval_id": auth_info.get("approval_id") if auth_info else None,
+                }
+            )
+            conn.execute(
+                """
+                UPDATE holds
+                SET operations_json=?, partial_lifts_json=?, updated_at=?
+                WHERE id=? AND status='active'
+                """,
+                (
+                    json.dumps(remaining_ops, ensure_ascii=False),
+                    json.dumps(plifts, ensure_ascii=False),
+                    ts,
+                    hid,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE holds
+                SET status='lifted', lifted_at=?, lifted_reason=?, lifted_verbatim=?,
+                    lifted_source_ref=?, lifted_origin_db=?, lifted_origin_ref=?,
+                    lifted_by_approval_id=?, updated_at=?
+                WHERE id=? AND status='active'
+                """,
+                (
+                    ts,
+                    reason,
+                    verbatim,
+                    (args.source_ref or (auth_info.get("origin_ref", "") if auth_info else "")).strip(),
+                    (auth_info.get("origin_db", "") if auth_info else ""),
+                    (auth_info.get("origin_ref", "") if auth_info else ""),
+                    auth_info.get("approval_id") if auth_info else None,
+                    ts,
+                    hid,
+                ),
+            )
         conn.execute("COMMIT")
     except BaseException:
         conn.rollback()
@@ -8175,7 +9701,10 @@ def cmd_lift_hold(args: argparse.Namespace) -> None:
         {
             "ok": True,
             "hold_id": hid,
-            "status": "lifted",
+            "status": "active" if is_partial else "lifted",
+            "partial_lift": is_partial,
+            "lifted_operations": effective_lifted_ops,
+            "remaining_operations": remaining_ops,
             "lifted_at": ts,
             "authorization_mode": auth_info["mode"] if auth_info else actor,
         },
@@ -8188,8 +9717,14 @@ def cmd_lift_hold(args: argparse.Namespace) -> None:
 def cmd_create_approval(args: argparse.Namespace) -> None:
     """Register a one-off owner approval with question, verbatim answer, operation, and parameters.
 
-    Enforces explicit --actor owner, uniqueness per (origin_db, origin_ref), and
-    strict compatibility with origin approval when --verify-origin is set."""
+    Enforces:
+    - explicit --actor owner (never auto-assigned)
+    - deterministic consent_key uniqueness across ALL statuses (M5: prevents double registration/reuse
+      of one owner 'yes' locally, on retry, or after consumption, while keeping distinct consents separate)
+    - strict compatibility of operation, project, action, params, max_amount, currency, valid_until
+      with origin approval when --verify-origin is set (M6)
+    - external verification via --verify-session-log or --verify-origin against an already-verified
+      origin approval so agents cannot self-mint verified authority (Owner Condition #5)."""
     if (getattr(args, "actor", None) or "").strip() != "owner":
         die(
             "authority violation: create-approval requires explicit --actor owner "
@@ -8222,9 +9757,11 @@ def cmd_create_approval(args: argparse.Namespace) -> None:
     origin_id_raw = getattr(args, "origin_id", None)
     utterance_id = getattr(args, "utterance_id", None)
     source_ref = (getattr(args, "source_ref", "") or "").strip()
-    if not (source_ref or (origin_db and origin_id_raw is not None) or utterance_id is not None):
+    consent_slot = (getattr(args, "consent_slot", "") or "").strip()
+    verify_session_log_path = (getattr(args, "verify_session_log", "") or "").strip()
+    if not (source_ref or (origin_db and origin_id_raw is not None) or utterance_id is not None or verify_session_log_path):
         die(
-            "create-approval requires --source-ref, --utterance-id, or --origin-db + --origin-id",
+            "create-approval requires --source-ref, --utterance-id, --verify-session-log, or --origin-db + --origin-id",
             where="create-approval",
             code=2,
         )
@@ -8238,11 +9775,16 @@ def cmd_create_approval(args: argparse.Namespace) -> None:
     project = (args.project or target_repo_root().name).strip()
     verification_level = "declared"
     verified_at: Optional[int] = None
+    session_log_ref = ""
 
     if utterance_id is not None:
         conn_u = connect(resolve_db_path(), need_vec=False)
         try:
-            _verify_utterance_binding(conn_u, int(utterance_id), answer, where="create-approval")
+            uinfo = _verify_utterance_binding(conn_u, int(utterance_id), answer, where="create-approval")
+            if uinfo.get("verification_level") == "verified":
+                verification_level = "verified"
+                verified_at = ts
+                session_log_ref = uinfo.get("session_log_ref", "")
         finally:
             conn_u.close()
 
@@ -8257,6 +9799,14 @@ def cmd_create_approval(args: argparse.Namespace) -> None:
             where="create-approval",
         )
         if ver["origin_type"] == "approval":
+            if ver.get("origin_verification_level") != "verified":
+                die(
+                    f"authority violation: origin {ver['origin_ref']} is not verified "
+                    f"(verification_level={ver.get('origin_verification_level')}); verify it against "
+                    "the owner session log in origin DB before forwarding",
+                    where="create-approval",
+                    code=3,
+                )
             if ver["origin_status"] != "available":
                 die(
                     f"origin approval {ver['origin_ref']} is not available (status={ver['origin_status']})",
@@ -8269,42 +9819,99 @@ def cmd_create_approval(args: argparse.Namespace) -> None:
                     where="create-approval",
                     code=3,
                 )
-            if ver.get("origin_project") and project and ver["origin_project"].lower() != project.lower():
+            # M6: strict operation matching — NEVER allow switching send -> prepare!
+            orig_op = str(ver.get("origin_operation") or "").strip().lower()
+            if orig_op:
+                if operation and operation != orig_op:
+                    die(
+                        f"operation mismatch with origin {ver['origin_ref']}: origin has '{orig_op}', got '{operation}'",
+                        where="create-approval",
+                        code=3,
+                    )
+                operation = orig_op
+            elif operation:
                 die(
-                    f"project mismatch with origin {ver['origin_ref']}: origin has '{ver['origin_project']}', got '{project}'",
+                    f"operation mismatch with origin {ver['origin_ref']}: origin has unspecified operation, cannot narrow to '{operation}'",
                     where="create-approval",
                     code=3,
                 )
-            if ver.get("origin_max_amount") is not None and args.max_amount is not None:
+            if ver.get("origin_project"):
+                if not project or ver["origin_project"].strip().lower() != project.lower():
+                    die(
+                        f"project mismatch with origin {ver['origin_ref']}: origin has '{ver['origin_project']}', got '{project}'",
+                        where="create-approval",
+                        code=3,
+                    )
+            if ver.get("origin_max_amount") is not None:
+                if args.max_amount is None:
+                    die(
+                        f"max_amount mismatch with origin {ver['origin_ref']}: origin caps amount at {ver['origin_max_amount']}, cannot omit --max-amount",
+                        where="create-approval",
+                        code=3,
+                    )
                 if float(args.max_amount) > float(ver["origin_max_amount"]):
                     die(
                         f"max_amount {args.max_amount} exceeds origin {ver['origin_ref']} max_amount {ver['origin_max_amount']}",
                         where="create-approval",
                         code=3,
                     )
-            if ver.get("origin_currency") and args.currency and ver["origin_currency"].upper() != args.currency.strip().upper():
+            if ver.get("origin_currency"):
+                if not args.currency or ver["origin_currency"].strip().upper() != args.currency.strip().upper():
+                    die(
+                        f"currency mismatch with origin {ver['origin_ref']}: origin has '{ver['origin_currency']}', got '{args.currency}'",
+                        where="create-approval",
+                        code=3,
+                    )
+            if ver.get("origin_valid_until") is not None:
+                if args.valid_until is None or int(args.valid_until) > int(ver["origin_valid_until"]):
+                    die(
+                        f"valid_until mismatch with origin {ver['origin_ref']}: origin expires at {ver['origin_valid_until']}, "
+                        f"got {args.valid_until}",
+                        where="create-approval",
+                        code=3,
+                    )
+            orig_params = ver.get("origin_params") or {}
+            if orig_params != params_obj:
                 die(
-                    f"currency mismatch with origin {ver['origin_ref']}: origin has '{ver['origin_currency']}', got '{args.currency}'",
+                    f"params mismatch with origin {ver['origin_ref']}: origin has {orig_params}, got {params_obj}",
                     where="create-approval",
                     code=3,
                 )
-            if ver.get("origin_params") and params_obj != ver["origin_params"]:
-                die(
-                    f"params mismatch with origin {ver['origin_ref']}: origin has {ver['origin_params']}, got {params_obj}",
-                    where="create-approval",
-                    code=3,
-                )
-            if not operation and ver.get("origin_operation"):
-                operation = ver["origin_operation"]
         verification_level = "verified"
         verified_at = ts
         origin_db = ver["origin_db"]
         origin_id_int = ver["origin_id"]
         origin_ref_canon = ver["origin_ref"]
+    elif verify_session_log_path:
+        sver = _verify_session_log(
+            verify_session_log_path,
+            answer,
+            allow_sentence_split=(utterance_id is not None),
+            where="create-approval",
+        )
+        verification_level = "verified"
+        verified_at = ts
+        session_log_ref = sver["session_log_ref"]
+        if not source_ref:
+            source_ref = session_log_ref
+
+    consent_key = _compute_consent_key(
+        origin_db=origin_db,
+        origin_ref=origin_ref_canon,
+        utterance_id=utterance_id,
+        session_log_ref=session_log_ref,
+        source_ref=source_ref,
+        answer=answer,
+        project=project,
+        action=action,
+        operation=operation,
+        params_obj=params_obj,
+        consent_slot=consent_slot,
+    )
 
     conn = connect(resolve_db_path(), need_vec=False)
     _ensure_governance_tables(conn, "create-approval")
-    # Uniqueness pre-check (also enforced by SQLite UNIQUE INDEX)
+    # Uniqueness pre-checks (also enforced atomically by SQLite UNIQUE INDEXes across ALL statuses)
     if origin_db and origin_ref_canon:
         dup = conn.execute(
             "SELECT id, status FROM approvals WHERE origin_db=? AND origin_ref=?",
@@ -8329,6 +9936,17 @@ def cmd_create_approval(args: argparse.Namespace) -> None:
                 where="create-approval",
                 code=3,
             )
+    dup_ck = conn.execute(
+        "SELECT id, status FROM approvals WHERE consent_key=?",
+        (consent_key,),
+    ).fetchone()
+    if dup_ck:
+        die(
+            f"duplicate one-off approval rejected (M5): same owner consent is already registered as "
+            f"approval:{dup_ck[0]} (status={dup_ck[1]}); one owner approval cannot be registered or used twice",
+            where="create-approval",
+            code=3,
+        )
 
     if getattr(args, "dry_run", False):
         json.dump(
@@ -8343,6 +9961,8 @@ def cmd_create_approval(args: argparse.Namespace) -> None:
                 "max_amount": args.max_amount,
                 "currency": (args.currency or "").strip(),
                 "origin_ref": origin_ref_canon,
+                "session_log_ref": session_log_ref,
+                "consent_key": consent_key,
                 "verification_level": verification_level,
             },
             sys.stdout,
@@ -8357,10 +9977,10 @@ def cmd_create_approval(args: argparse.Namespace) -> None:
             """
             INSERT INTO approvals(
                 source_object_id, project, action, operation, params_json, question_text,
-                owner_answer_verbatim, source_ref, origin_db, origin_id, origin_ref,
-                utterance_id, verification_level, verified_at, max_amount, currency, valid_until,
-                status, created_at, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'available',?,?)
+                owner_answer_verbatim, consent_key, source_ref, origin_db, origin_id, origin_ref,
+                session_log_ref, utterance_id, verification_level, verified_at, max_amount,
+                currency, valid_until, status, created_at, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'available',?,?)
             """,
             (
                 args.source_object_id,
@@ -8370,10 +9990,12 @@ def cmd_create_approval(args: argparse.Namespace) -> None:
                 json.dumps(params_obj, ensure_ascii=False, sort_keys=True),
                 question,
                 answer,
+                consent_key,
                 source_ref,
                 origin_db,
                 origin_id_int,
                 origin_ref_canon,
+                session_log_ref,
                 utterance_id,
                 verification_level,
                 verified_at,
@@ -8404,6 +10026,8 @@ def cmd_create_approval(args: argparse.Namespace) -> None:
             "max_amount": args.max_amount,
             "currency": (args.currency or "").strip(),
             "origin_ref": origin_ref_canon,
+            "session_log_ref": session_log_ref,
+            "consent_key": consent_key,
             "verification_level": verification_level,
         },
         sys.stdout,
@@ -8425,8 +10049,10 @@ def _reserve_origin_approval_atomic(
     amount: Optional[float],
     currency: str,
     caller_params: Optional[Dict[str, Any]],
-) -> None:
-    """Single authoritative reservation center for forwarded approval:N records."""
+) -> List[str]:
+    """Single authoritative reservation center for forwarded approval:N records (M6).
+    Always checks origin holds against the union of origin approval's OWN operation and
+    caller check_ops, and verifies origin holds_audit_status and verification_level."""
     opath = Path(origin_db).expanduser().resolve()
     if not opath.is_file():
         die(
@@ -8438,18 +10064,18 @@ def _reserve_origin_approval_atomic(
     try:
         oconn.execute("PRAGMA busy_timeout = 5000")
         oconn.execute("BEGIN IMMEDIATE")
-        for op in check_ops:
-            oholds = _active_holds(oconn, operation=op, project=project)
-            if oholds:
-                oconn.rollback()
-                die(
-                    f"blocked by active hold:{oholds[0]['hold_id']} in origin DB {opath}: {oholds[0]['reason']}",
-                    where="reserve-approval",
-                    code=HOLD_BLOCKED_EXIT_CODE,
-                )
+        if _holds_audit_status(oconn) != "verified":
+            oconn.rollback()
+            die(
+                f"blocked: origin DB {opath} has pending holds audit (fail-closed)",
+                where="reserve-approval",
+                code=HOLD_BLOCKED_EXIT_CODE,
+            )
+        ocols = _table_columns(oconn, "approvals")
+        op_expr = "operation" if "operation" in ocols else "''"
         orow = oconn.execute(
-            "SELECT project, action, params_json, max_amount, currency, valid_until, status, reserved_by "
-            "FROM approvals WHERE id = ?",
+            f"SELECT project, action, {op_expr}, params_json, max_amount, currency, valid_until, "
+            "status, reserved_by, verification_level FROM approvals WHERE id = ?",
             (int(origin_approval_id),),
         ).fetchone()
         if not orow:
@@ -8459,7 +10085,47 @@ def _reserve_origin_approval_atomic(
                 where="reserve-approval",
                 code=3,
             )
-        o_proj, o_act, o_params_json, o_max, o_cur, o_until, o_status, o_res_by = orow
+        (
+            o_proj, o_act, o_op_raw, o_params_json, o_max, o_cur,
+            o_until, o_status, o_res_by, o_vlevel,
+        ) = orow
+        if str(o_vlevel or "declared") != "verified":
+            oconn.rollback()
+            die(
+                f"authority violation: origin approval:{origin_approval_id} in {opath} is not verified "
+                f"(verification_level={o_vlevel})",
+                where="reserve-approval",
+                code=3,
+            )
+        o_op = str(o_op_raw or "").strip().lower()
+        # M6: reject if caller tried to narrow/switch operation away from origin approval's operation
+        if o_op and o_op != "all":
+            for cop in check_ops:
+                if cop and cop != "all" and cop != o_op and not (cop == "spend" and o_max is not None):
+                    oconn.rollback()
+                    die(
+                        f"operation mismatch with origin approval:{origin_approval_id}: "
+                        f"origin operation is '{o_op}', caller requested '{cop}'",
+                        where="reserve-approval",
+                        code=3,
+                    )
+        origin_ops_to_check: List[str] = []
+        for candidate in (o_op, *check_ops):
+            if candidate and candidate not in origin_ops_to_check:
+                origin_ops_to_check.append(candidate)
+        if not origin_ops_to_check:
+            origin_ops_to_check = ["all"]
+        effective_proj = str(o_proj or project or "").strip()
+        for op in origin_ops_to_check:
+            oholds = _active_holds(oconn, operation=op, project=effective_proj)
+            if oholds:
+                oconn.rollback()
+                die(
+                    f"blocked by active hold:{oholds[0]['hold_id']} in origin DB {opath} (op={op}): "
+                    f"{oholds[0]['reason']}",
+                    where="reserve-approval",
+                    code=HOLD_BLOCKED_EXIT_CODE,
+                )
         if str(o_status) != "available":
             oconn.rollback()
             die(
@@ -8486,7 +10152,7 @@ def _reserve_origin_approval_atomic(
             die(f"currency mismatch with origin approval:{origin_approval_id}", where="reserve-approval", code=3)
         o_params = json.loads(o_params_json or "{}")
         if o_params:
-            if caller_params is None or any(caller_params.get(k) != v for k, v in o_params.items()):
+            if caller_params is None or caller_params != o_params:
                 oconn.rollback()
                 die(f"essential parameters mismatch with origin approval:{origin_approval_id}", where="reserve-approval", code=3)
         cur = oconn.execute(
@@ -8501,6 +10167,7 @@ def _reserve_origin_approval_atomic(
             oconn.rollback()
             die(f"origin approval:{origin_approval_id} could not be reserved atomically", where="reserve-approval", code=3)
         oconn.execute("COMMIT")
+        return origin_ops_to_check
     except SystemExit:
         raise
     except BaseException:
@@ -8514,11 +10181,13 @@ def _reserve_origin_approval_atomic(
 
 
 def cmd_reserve_approval(args: argparse.Namespace) -> None:
-    """Atomically reserve an available one-off approval using BEGIN IMMEDIATE.
+    """Atomically reserve an available, EXTERNALLY VERIFIED one-off approval using BEGIN IMMEDIATE.
 
-    Enforces project scoping, operation-specific hold checks (never letting a send hold
-    pass or an unrelated project's hold interfere), essential parameter verification, and
-    single-center atomic reservation in the origin DB for forwarded approval:N consents."""
+    Enforces:
+    - Owner Condition #5: verification_level == 'verified' (self-declared approvals cannot be reserved!)
+    - M1: holds_audit_status == 'verified' (fail-closed during post-migration audit gap)
+    - M6: project scoping, operation-specific hold checks in BOTH local and origin DBs,
+      strict essential parameter verification, and single-center atomic reservation."""
     aid = int(args.id)
     by = (args.by or "").strip()
     if not by:
@@ -8543,17 +10212,46 @@ def cmd_reserve_approval(args: argparse.Namespace) -> None:
     token = secrets.token_hex(12)
 
     origin_reserved: Optional[Tuple[str, int]] = None
+    origin_ops_checked: List[str] = []
     try:
         conn.execute("BEGIN IMMEDIATE")
+        if _holds_audit_status(conn) != "verified":
+            conn.rollback()
+            die(
+                "blocked: legacy holds audit pending after migration (run promote-legacy-hold and verify-holds-audit)",
+                where="reserve-approval",
+                code=HOLD_BLOCKED_EXIT_CODE,
+            )
         row = conn.execute(
             "SELECT project, action, operation, params_json, max_amount, currency, valid_until, "
-            "status, reserved_by, origin_db, origin_ref FROM approvals WHERE id = ?",
+            "status, reserved_by, origin_db, origin_ref, verification_level, execution_claimed_at "
+            "FROM approvals WHERE id = ?",
             (aid,),
         ).fetchone()
         if not row:
             conn.rollback()
             die(f"approval #{aid} not found", where="reserve-approval", code=2)
-        a_proj, action, a_op, params_json, max_amount, a_cur, valid_until, status, reserved_by, a_odb, a_oref = row
+        (
+            a_proj, action, a_op, params_json, max_amount, a_cur, valid_until,
+            status, reserved_by, a_odb, a_oref, a_vlevel, a_exec_claimed,
+        ) = row
+
+        if str(a_vlevel or "declared") != "verified":
+            conn.rollback()
+            die(
+                f"authority violation: approval #{aid} has verification_level='{a_vlevel}', not 'verified'; "
+                "self-declared approvals cannot be reserved or executed — verify via --verify-session-log "
+                "or --verify-origin first (Owner Condition #5)",
+                where="reserve-approval",
+                code=3,
+            )
+        if a_exec_claimed is not None:
+            conn.rollback()
+            die(
+                f"approval #{aid} was already claimed for execution at {a_exec_claimed}; verify outcome before retry",
+                where="reserve-approval",
+                code=3,
+            )
 
         req_proj = (getattr(args, "project", "") or "").strip()
         if req_proj and a_proj and req_proj.lower() != str(a_proj).strip().lower():
@@ -8581,7 +10279,6 @@ def cmd_reserve_approval(args: argparse.Namespace) -> None:
         if (max_amount is not None or args.amount is not None) and "spend" not in check_ops:
             check_ops.append("spend")
         if not check_ops:
-            # Fail-closed when neither approval nor caller specified a narrow operation.
             check_ops = ["all"]
 
         for op in check_ops:
@@ -8643,15 +10340,11 @@ def cmd_reserve_approval(args: argparse.Namespace) -> None:
                     where="reserve-approval",
                     code=3,
                 )
-            mismatched = {
-                k: {"expected": v, "got": caller_params.get(k)}
-                for k, v in stored_params.items()
-                if caller_params.get(k) != v
-            }
-            if mismatched:
+            if caller_params != stored_params:
                 conn.rollback()
                 die(
-                    f"essential parameters mismatch on approval #{aid}: {json.dumps(mismatched, ensure_ascii=False)}",
+                    f"essential parameters mismatch on approval #{aid}: expected {json.dumps(stored_params, ensure_ascii=False)}, "
+                    f"got {json.dumps(caller_params, ensure_ascii=False)}",
                     where="reserve-approval",
                     code=3,
                 )
@@ -8661,7 +10354,7 @@ def cmd_reserve_approval(args: argparse.Namespace) -> None:
             opath = Path(a_odb).expanduser().resolve()
             if opath != local_db_path:
                 orig_aid = int(str(a_oref).split(":", 1)[1])
-                _reserve_origin_approval_atomic(
+                origin_ops_checked = _reserve_origin_approval_atomic(
                     str(opath),
                     orig_aid,
                     by=by,
@@ -8722,7 +10415,7 @@ def cmd_reserve_approval(args: argparse.Namespace) -> None:
             "approval_id": aid,
             "project": effective_project,
             "action": str(action),
-            "operations_checked": check_ops,
+            "operations_checked": sorted(set([*check_ops, *origin_ops_checked])),
             "status": "reserved",
             "reserved_by": by,
             "reservation_token": token,
@@ -8840,7 +10533,7 @@ def cmd_record_order(args: argparse.Namespace) -> None:
         except Exception as exc:
             die(f"--parts-json must be a non-empty JSON array: {exc}", where="record-order", code=2)
 
-        # Validate every part up front against full_verbatim BEFORE writing anything!
+        # Validate EVERY part up front against full_verbatim BEFORE writing anything!
         validated_parts: List[Dict[str, Any]] = []
         for idx, part in enumerate(parts):
             if not isinstance(part, dict):
@@ -8851,43 +10544,94 @@ def cmd_record_order(args: argparse.Namespace) -> None:
             pverb = str(part.get("verbatim") or part.get("answer") or "").strip()
             if not pverb:
                 die(f"parts[{idx}] requires non-empty 'verbatim'", where="record-order", code=2)
-            if not _verbatim_matches_source(pverb, [full_verbatim]):
+            if not _verbatim_matches_source(pverb, [full_verbatim], allow_sentence_split=True):
                 die(
                     f"authority violation: parts[{idx}] verbatim does not match an exact complete sentence/quote "
                     "of the full original mixed message",
                     where="record-order",
                     code=3,
                 )
+            norm_part: Dict[str, Any] = {**part, "category": pcat, "verbatim": pverb}
             if pcat == "standing_rule":
                 if not str(part.get("permanence_reason") or "").strip():
                     die(f"parts[{idx}] (standing_rule) requires non-empty 'permanence_reason'", where="record-order", code=2)
+                pscope = str(part.get("scope") or args.scope or "orchestration").strip()
+                if pscope not in ("repo", "orchestration", "execution", "review", "memory", "git", "other"):
+                    die(f"parts[{idx}].scope invalid: {pscope!r}", where="record-order", code=2)
+                norm_part["_scope"] = pscope
+                norm_part["_name"] = str(part.get("name") or part.get("title") or _clip(pverb, 90)).strip()
+                norm_part["_source_file"] = str(part.get("source_file") or args.source_file or source_ref).strip()
+            elif pcat == "operational_order":
+                itot = part.get("items_total")
+                if itot is not None and int(itot) < 1:
+                    die(f"parts[{idx}].items_total must be >= 1", where="record-order", code=2)
+                norm_part["_title"] = str(part.get("title") or part.get("name") or _clip(pverb, 100)).strip()
+                norm_part["_priority"] = str(part.get("priority") or "normal").strip()
+                if norm_part["_priority"] not in ("low", "normal", "high", "critical"):
+                    die(f"parts[{idx}].priority invalid: {norm_part['_priority']!r}", where="record-order", code=2)
             elif pcat == "temporary_hold":
-                _validate_operations(str(part.get("operations") or "all"), allow_multiple=True, where="record-order")
+                norm_part["_ops"] = _validate_operations(str(part.get("operations") or "all"), allow_multiple=True, where="record-order")
                 if not str(part.get("reason") or part.get("title") or "").strip():
                     die(f"parts[{idx}] (temporary_hold) requires 'reason' or 'title'", where="record-order", code=2)
             elif pcat == "one_off_approval":
                 if not (str(part.get("action") or "").strip() and str(part.get("question") or "").strip()):
                     die(f"parts[{idx}] (one_off_approval) requires 'action' and 'question'", where="record-order", code=2)
-                if part.get("operation"):
-                    _validate_operations(str(part["operation"]), allow_multiple=False, where="record-order")
-                if "params" in part and isinstance(part["params"], str):
+                raw_op = str(part.get("operation") or "").strip()
+                if raw_op:
+                    norm_part["_op"] = _validate_operations(raw_op, allow_multiple=False, where="record-order")[0]
+                elif part.get("max_amount") is not None:
+                    norm_part["_op"] = "spend"
+                else:
+                    norm_part["_op"] = ""
+                raw_p = part.get("params", {})
+                if isinstance(raw_p, str):
                     try:
-                        parsed_p = json.loads(part["params"] or "{}")
+                        parsed_p = json.loads(raw_p or "{}")
                         if not isinstance(parsed_p, dict):
                             raise ValueError("must be JSON object")
+                        norm_part["_params"] = parsed_p
                     except Exception as exc:
                         die(f"parts[{idx}].params invalid JSON object: {exc}", where="record-order", code=2)
-            validated_parts.append({"category": pcat, "verbatim": pverb, **part})
+                elif isinstance(raw_p, dict):
+                    norm_part["_params"] = raw_p
+                else:
+                    die(f"parts[{idx}].params must be a JSON object", where="record-order", code=2)
+            validated_parts.append(norm_part)
 
+        ts = now_utc()
+        origin_db = _canonical_origin_db(args.origin_db or "")
+        origin_id_raw = args.origin_id
+        origin_id_int: Optional[int] = None
+        origin_ref_canon = ""
+        if origin_id_raw is not None and str(origin_id_raw).strip():
+            okind, onum, origin_ref_canon = _parse_origin_ref(origin_id_raw, where="record-order")
+            origin_id_int = onum if okind == "object" else None
+        verification_level = "declared"
+        verified_at: Optional[int] = None
+        session_log_ref = ""
         if args.verify_origin:
-            _verify_origin_record(
-                (args.origin_db or "").strip(),
-                args.origin_id,
+            ver = _verify_origin_record(
+                origin_db,
+                origin_id_raw,
                 full_verbatim,
                 expected_actor="owner",
                 allow_legacy_claim=bool(getattr(args, "allow_legacy_claim", False)),
                 where="record-order",
             )
+            verification_level = "verified"
+            verified_at = ts
+            origin_db = ver["origin_db"]
+            origin_id_int = ver["origin_id"]
+            origin_ref_canon = ver["origin_ref"]
+        elif (getattr(args, "verify_session_log", "") or "").strip():
+            sver = _verify_session_log(
+                getattr(args, "verify_session_log", ""),
+                full_verbatim,
+                where="record-order",
+            )
+            verification_level = "verified"
+            verified_at = ts
+            session_log_ref = sver["session_log_ref"]
 
         if args.dry_run:
             json.dump(
@@ -8896,6 +10640,8 @@ def cmd_record_order(args: argparse.Namespace) -> None:
                     "dry_run": True,
                     "category": "mixed",
                     "source_ref": source_ref,
+                    "verification_level": verification_level,
+                    "session_log_ref": session_log_ref,
                     "full_verbatim_length": len(full_verbatim),
                     "parts_count": len(validated_parts),
                     "parts_preview": [
@@ -8908,97 +10654,401 @@ def cmd_record_order(args: argparse.Namespace) -> None:
             sys.stdout.write("\n")
             return
 
-        # Step 1: store full original utterance once
-        utt_ns = argparse.Namespace(
-            actor="owner",
-            verbatim=full_verbatim,
-            source_ref=source_ref,
-            source_session=args.source_session or "",
-            delivered_by=args.delivered_by or "",
-            origin_db=args.origin_db or "",
-            origin_id=args.origin_id,
-            verify_origin=bool(args.verify_origin),
-            allow_legacy_claim=bool(getattr(args, "allow_legacy_claim", False)),
-            dry_run=False,
-        )
-        buf = io.StringIO()
-        saved_stdout = sys.stdout
-        try:
-            sys.stdout = buf
-            cmd_record_utterance(utt_ns)
-        finally:
-            sys.stdout = saved_stdout
-        utt_res = json.loads(buf.getvalue())
-        uid = int(utt_res["utterance_id"])
+        # M7: Decouple optional network vector embedding from critical local atomic storage!
+        # Pre-compute embeddings BEFORE BEGIN IMMEDIATE; if embedding API is unavailable,
+        # proceed cleanly with local FTS indexing so holds + orders + approvals commit TOGETHER
+        # atomically and never leave an approval stranded without its companion hold!
+        precomputed_vecs: Dict[int, Optional[List[float]]] = {}
+        embedding_status = "skipped" if args.no_embed else "embedded"
+        embedding_warnings: List[str] = []
+        if not args.no_embed:
+            for idx, p in enumerate(validated_parts):
+                pcat = p["category"]
+                if pcat == "standing_rule":
+                    emb_text = compose_embedding_text([
+                        ("Policy", p["_name"]),
+                        ("Scope", p["_scope"]),
+                        ("Status", "active"),
+                        ("Text", p["verbatim"]),
+                    ])
+                elif pcat == "operational_order":
+                    emb_text = compose_embedding_text([
+                        ("Order", p["_title"]),
+                        ("Verbatim", p["verbatim"]),
+                        ("Scope", str(p.get("scope") or args.scope or "")),
+                        ("ExpectedOutcome", str(p.get("expected_outcome") or "")),
+                    ])
+                else:
+                    continue
+                p["_emb_text"] = emb_text
+                saved_out = sys.stdout
+                err_buf = io.StringIO()
+                try:
+                    sys.stdout = err_buf
+                    precomputed_vecs[idx] = call_embed(emb_text)
+                except (SystemExit, Exception) as exc:
+                    precomputed_vecs[idx] = None
+                    embedding_status = "deferred_offline"
+                    captured = err_buf.getvalue().strip()
+                    embedding_warnings.append(f"part[{idx}] ({pcat}): {captured or exc}")
+                finally:
+                    sys.stdout = saved_out
+        else:
+            for idx, p in enumerate(validated_parts):
+                pcat = p["category"]
+                if pcat == "standing_rule":
+                    p["_emb_text"] = compose_embedding_text([
+                        ("Policy", p["_name"]),
+                        ("Scope", p["_scope"]),
+                        ("Status", "active"),
+                        ("Text", p["verbatim"]),
+                    ])
+                elif pcat == "operational_order":
+                    p["_emb_text"] = compose_embedding_text([
+                        ("Order", p["_title"]),
+                        ("Verbatim", p["verbatim"]),
+                        ("Scope", str(p.get("scope") or args.scope or "")),
+                        ("ExpectedOutcome", str(p.get("expected_outcome") or "")),
+                    ])
 
-        created_parts: List[Dict[str, Any]] = []
-        for p in validated_parts:
-            pcat = p["category"]
-            p_ns = argparse.Namespace(
-                actor="owner",
-                category=pcat,
-                title=str(p.get("title") or ""),
-                name=str(p.get("name") or ""),
-                verbatim=p["verbatim"],
-                summary=str(p.get("summary") or ""),
-                scope=str(p.get("scope") or args.scope or ""),
-                permanence_reason=str(p.get("permanence_reason") or ""),
-                source_file=str(p.get("source_file") or args.source_file or source_ref),
-                effective_from=p.get("effective_from", args.effective_from),
-                retires=p.get("retires"),
-                retirement_reason=str(p.get("retirement_reason") or ""),
-                priority=str(p.get("priority") or "normal"),
-                executor=str(p.get("executor") or ""),
-                expected_outcome=str(p.get("expected_outcome") or ""),
-                items_total=p.get("items_total"),
-                due_at=p.get("due_at"),
-                wf=list(p.get("wf") or []),
-                reason=str(p.get("reason") or p.get("title") or ""),
-                project=str(p.get("project") or args.project or ""),
-                operations=str(p.get("operations") or "all"),
-                operation=str(p.get("operation") or ""),
-                release_condition=str(p.get("release_condition") or "explicit_owner_release"),
-                valid_until=p.get("valid_until"),
-                action=str(p.get("action") or ""),
-                question=str(p.get("question") or ""),
-                answer=str(p.get("answer") or p["verbatim"]),
-                params=json.dumps(p.get("params", {}), ensure_ascii=False)
-                if isinstance(p.get("params"), dict)
-                else str(p.get("params") or "{}"),
-                max_amount=p.get("max_amount"),
-                currency=str(p.get("currency") or ""),
-                source_session=args.source_session or "",
-                source_ref=source_ref,
-                delivered_by=args.delivered_by or "",
-                origin_db=args.origin_db or "",
-                origin_id=args.origin_id,
-                verify_origin=bool(args.verify_origin),
-                allow_legacy_claim=bool(getattr(args, "allow_legacy_claim", False)),
-                source_object_id=p.get("source_object_id"),
-                utterance_id=uid,
-                no_embed=bool(args.no_embed),
-                dry_run=False,
-                parts_json="[]",
+        need_vec_ext = any(v is not None for v in precomputed_vecs.values())
+        conn = connect(resolve_db_path(), need_vec=need_vec_ext)
+        _ensure_governance_tables(conn, "record-order")
+        dedup_key = _compute_utterance_dedup_key(source_ref, full_verbatim)
+
+        # Idempotent replay check: repeating the exact same mixed command returns existing records without duplicates!
+        existing_u = conn.execute(
+            "SELECT id, verification_level FROM owner_utterances WHERE dedup_key = ?",
+            (dedup_key,),
+        ).fetchone()
+        if existing_u:
+            ex_uid = int(existing_u[0])
+            ex_parts: List[Dict[str, Any]] = []
+            for r in conn.execute(
+                "SELECT rp.object_id, o.object_type FROM record_provenance rp "
+                "JOIN objects o ON o.id = rp.object_id WHERE rp.utterance_id = ? ORDER BY rp.object_id ASC",
+                (ex_uid,),
+            ).fetchall():
+                ex_parts.append({"category": "standing_rule" if r[1] == "policy" else "operational_order", "object_id": int(r[0])})
+            for r in conn.execute("SELECT id FROM holds WHERE utterance_id = ? ORDER BY id ASC", (ex_uid,)).fetchall():
+                ex_parts.append({"category": "temporary_hold", "hold_id": int(r[0])})
+            for r in conn.execute("SELECT id FROM approvals WHERE utterance_id = ? ORDER BY id ASC", (ex_uid,)).fetchall():
+                ex_parts.append({"category": "one_off_approval", "approval_id": int(r[0])})
+            json.dump(
+                {
+                    "ok": True,
+                    "already_recorded": True,
+                    "category": "mixed",
+                    "utterance_id": ex_uid,
+                    "utterance_ref": f"utterance:{ex_uid}",
+                    "verification_level": str(existing_u[1]),
+                    "parts": ex_parts,
+                },
+                sys.stdout,
+                ensure_ascii=False,
             )
-            pbuf = io.StringIO()
-            try:
-                sys.stdout = pbuf
-                cmd_record_order(p_ns)
-            finally:
-                sys.stdout = saved_stdout
-            created_parts.append({"category": pcat, **json.loads(pbuf.getvalue())})
+            sys.stdout.write("\n")
+            return
 
-        json.dump(
-            {
-                "ok": True,
-                "category": "mixed",
-                "utterance_id": uid,
-                "utterance_ref": f"utterance:{uid}",
-                "parts": created_parts,
-            },
-            sys.stdout,
-            ensure_ascii=False,
-        )
+        # SINGLE ATOMIC TRANSACTION for utterance + ALL parts (M7)!
+        created_parts: List[Dict[str, Any]] = []
+        default_proj = (args.project or target_repo_root().name).strip()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            ucur = conn.execute(
+                """
+                INSERT INTO owner_utterances(
+                    actor, source_session, source_ref, full_verbatim, dedup_key, delivered_by,
+                    origin_db, origin_ref, session_log_ref, verification_level, verified_at,
+                    recorded_at, created_at, updated_at
+                ) VALUES ('owner',?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    (args.source_session or "").strip(),
+                    source_ref,
+                    full_verbatim,
+                    dedup_key,
+                    (args.delivered_by or "").strip(),
+                    origin_db,
+                    origin_ref_canon,
+                    session_log_ref,
+                    verification_level,
+                    verified_at,
+                    ts,
+                    ts,
+                    ts,
+                ),
+            )
+            uid = int(ucur.lastrowid)
+
+            for idx, p in enumerate(validated_parts):
+                pcat = p["category"]
+                pverb = p["verbatim"]
+                pproj = str(p.get("project") or default_proj).strip()
+
+                if pcat == "standing_rule":
+                    new_eff = p.get("effective_from", args.effective_from) or ts
+                    obj_id = insert_object(conn, "policy", ts)
+                    conn.execute(
+                        """
+                        INSERT INTO policies(
+                            object_id, policy_name, effective_from, source_file, status,
+                            policy_text, scope, retires_policy_id, created_at, updated_at
+                        ) VALUES (?,?,?,?,'active',?,?,NULL,?,?)
+                        """,
+                        (obj_id, p["_name"], new_eff, p["_source_file"], pverb, p["_scope"], ts, ts),
+                    )
+                    _record_provenance(
+                        conn,
+                        obj_id,
+                        actor="owner",
+                        source_session=(args.source_session or "").strip(),
+                        source_ref=source_ref,
+                        verbatim_text=pverb,
+                        scope=p["_scope"],
+                        permanence_reason=str(p["permanence_reason"]).strip(),
+                        delivered_by=(args.delivered_by or "").strip(),
+                        origin_db=origin_db,
+                        origin_id=origin_id_int,
+                        origin_ref=origin_ref_canon,
+                        session_log_ref=session_log_ref,
+                        utterance_id=uid,
+                        verification_level=verification_level,
+                        verified_at=verified_at,
+                        ts=ts,
+                    )
+                    vec = precomputed_vecs.get(idx)
+                    materialize(
+                        conn,
+                        obj_id,
+                        "policy",
+                        title=p["_name"],
+                        summary=f"{p['_scope']} :: active",
+                        body=pverb,
+                        tags=f"scope:{p['_scope']},status:active",
+                        aliases="",
+                        embedding_text=p["_emb_text"],
+                        ts=ts,
+                        skip_embedding=(vec is None),
+                        precomputed_vec=vec,
+                    )
+                    created_parts.append({
+                        "category": "standing_rule",
+                        "ok": True,
+                        "object_id": obj_id,
+                        "policy_name": p["_name"],
+                        "verification_level": verification_level,
+                    })
+
+                elif pcat == "operational_order":
+                    wf_db_ids: List[Tuple[str, int]] = []
+                    for wf_code in list(p.get("wf") or []):
+                        wrow = conn.execute(
+                            "SELECT id, wf_id FROM workflow_tasks WHERE wf_id = ?", (wf_code,)
+                        ).fetchone()
+                        if not wrow:
+                            die(f"workflow_task '{wf_code}' not found", where="record-order", code=2)
+                        wf_db_ids.append((str(wrow[1]), int(wrow[0])))
+                    oid = insert_object(conn, "task", ts)
+                    conn.execute(
+                        """
+                        INSERT INTO tasks(
+                            object_id, title, summary, status, priority,
+                            opened_at, due_at, created_at, updated_at
+                        ) VALUES (?,?,?,'open',?,?,?,?,?)
+                        """,
+                        (oid, p["_title"], pverb, p["_priority"], ts, p.get("due_at"), ts, ts),
+                    )
+                    itot = int(p["items_total"]) if p.get("items_total") is not None else None
+                    conn.execute(
+                        """
+                        INSERT INTO task_meta(
+                            task_object_id, kind, executor, scope, expected_outcome,
+                            items_total, items_done, items_obsolete, items_cancelled, updated_at
+                        ) VALUES (?,'operational_order',?,?,?,?,0,0,0,?)
+                        """,
+                        (
+                            oid,
+                            str(p.get("executor") or "").strip(),
+                            str(p.get("scope") or args.scope or "").strip(),
+                            str(p.get("expected_outcome") or "").strip(),
+                            itot,
+                            ts,
+                        ),
+                    )
+                    _record_provenance(
+                        conn,
+                        oid,
+                        actor="owner",
+                        source_session=(args.source_session or "").strip(),
+                        source_ref=source_ref,
+                        verbatim_text=pverb,
+                        scope=str(p.get("scope") or args.scope or "").strip(),
+                        delivered_by=(args.delivered_by or "").strip(),
+                        origin_db=origin_db,
+                        origin_id=origin_id_int,
+                        origin_ref=origin_ref_canon,
+                        session_log_ref=session_log_ref,
+                        utterance_id=uid,
+                        verification_level=verification_level,
+                        verified_at=verified_at,
+                        ts=ts,
+                    )
+                    for _wf_name, wf_id_int in wf_db_ids:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO task_workflow_links(task_object_id, workflow_task_id, created_at) "
+                            "VALUES (?,?,?)",
+                            (oid, wf_id_int, ts),
+                        )
+                    vec = precomputed_vecs.get(idx)
+                    exp_out = str(p.get("expected_outcome") or "").strip()
+                    materialize(
+                        conn,
+                        oid,
+                        "task",
+                        title=p["_title"],
+                        summary=pverb,
+                        body=pverb + (f"\n\nExpected outcome: {exp_out}" if exp_out else ""),
+                        tags=f"operational_order,status:open,priority:{p['_priority']}",
+                        aliases="",
+                        embedding_text=p["_emb_text"],
+                        ts=ts,
+                        skip_embedding=(vec is None),
+                        precomputed_vec=vec,
+                    )
+                    created_parts.append({
+                        "category": "operational_order",
+                        "ok": True,
+                        "object_id": oid,
+                        "title": p["_title"],
+                        "status": "open",
+                        "verification_level": verification_level,
+                    })
+
+                elif pcat == "temporary_hold":
+                    hcur = conn.execute(
+                        """
+                        INSERT INTO holds(
+                            source_object_id, project, operations_json, reason, verbatim_text,
+                            release_condition, valid_until, status, actor, source_ref,
+                            origin_db, origin_id, origin_ref, session_log_ref, utterance_id,
+                            verification_level, verified_at, started_at, created_at, updated_at
+                        ) VALUES (?,?,?,?,?,?,?,'active','owner',?,?,?,?,?,?,?,?,?,?,?)
+                        """,
+                        (
+                            p.get("source_object_id"),
+                            pproj,
+                            json.dumps(p["_ops"], ensure_ascii=False),
+                            str(p.get("reason") or p.get("title") or "").strip(),
+                            pverb,
+                            str(p.get("release_condition") or "explicit_owner_release").strip(),
+                            p.get("valid_until"),
+                            source_ref,
+                            origin_db,
+                            origin_id_int,
+                            origin_ref_canon,
+                            session_log_ref,
+                            uid,
+                            verification_level,
+                            verified_at,
+                            ts,
+                            ts,
+                            ts,
+                        ),
+                    )
+                    created_parts.append({
+                        "category": "temporary_hold",
+                        "ok": True,
+                        "hold_id": int(hcur.lastrowid),
+                        "project": pproj,
+                        "operations": p["_ops"],
+                        "status": "active",
+                        "verification_level": verification_level,
+                    })
+
+                elif pcat == "one_off_approval":
+                    pact = str(p["action"]).strip()
+                    pq = str(p["question"]).strip()
+                    pans = str(p.get("answer") or pverb).strip()
+                    pop = p["_op"]
+                    pparams = p["_params"]
+                    pslot = str(p.get("consent_slot") or "").strip()
+                    ckey = _compute_consent_key(
+                        origin_db=origin_db,
+                        origin_ref=origin_ref_canon,
+                        utterance_id=uid,
+                        session_log_ref=session_log_ref,
+                        source_ref=source_ref,
+                        answer=pans,
+                        project=pproj,
+                        action=pact,
+                        operation=pop,
+                        params_obj=pparams,
+                        consent_slot=pslot,
+                    )
+                    acur = conn.execute(
+                        """
+                        INSERT INTO approvals(
+                            source_object_id, project, action, operation, params_json, question_text,
+                            owner_answer_verbatim, consent_key, source_ref, origin_db, origin_id, origin_ref,
+                            session_log_ref, utterance_id, verification_level, verified_at, max_amount,
+                            currency, valid_until, status, created_at, updated_at
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'available',?,?)
+                        """,
+                        (
+                            p.get("source_object_id"),
+                            pproj,
+                            pact,
+                            pop,
+                            json.dumps(pparams, ensure_ascii=False, sort_keys=True),
+                            pq,
+                            pans,
+                            ckey,
+                            source_ref,
+                            origin_db,
+                            origin_id_int,
+                            origin_ref_canon,
+                            session_log_ref,
+                            uid,
+                            verification_level,
+                            verified_at,
+                            p.get("max_amount"),
+                            str(p.get("currency") or "").strip(),
+                            p.get("valid_until"),
+                            ts,
+                            ts,
+                        ),
+                    )
+                    created_parts.append({
+                        "category": "one_off_approval",
+                        "ok": True,
+                        "approval_id": int(acur.lastrowid),
+                        "project": pproj,
+                        "action": pact,
+                        "operation": pop,
+                        "status": "available",
+                        "consent_key": ckey,
+                        "verification_level": verification_level,
+                    })
+
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.rollback()
+            raise
+
+        out_payload: Dict[str, Any] = {
+            "ok": True,
+            "already_recorded": False,
+            "category": "mixed",
+            "utterance_id": uid,
+            "utterance_ref": f"utterance:{uid}",
+            "verification_level": verification_level,
+            "embedding_status": embedding_status,
+            "parts": created_parts,
+        }
+        if embedding_warnings:
+            out_payload["embedding_warnings"] = embedding_warnings
+        json.dump(out_payload, sys.stdout, ensure_ascii=False)
         sys.stdout.write("\n")
         return
 
@@ -9031,6 +11081,7 @@ def cmd_record_order(args: argparse.Namespace) -> None:
             origin_db=args.origin_db or "",
             origin_id=args.origin_id,
             verify_origin=bool(args.verify_origin),
+            verify_session_log=(getattr(args, "verify_session_log", "") or ""),
             allow_legacy_claim=bool(getattr(args, "allow_legacy_claim", False)),
             utterance_id=getattr(args, "utterance_id", None),
             no_embed=bool(args.no_embed),
@@ -9059,6 +11110,7 @@ def cmd_record_order(args: argparse.Namespace) -> None:
             origin_db=args.origin_db or "",
             origin_id=args.origin_id,
             verify_origin=bool(args.verify_origin),
+            verify_session_log=(getattr(args, "verify_session_log", "") or ""),
             allow_legacy_claim=bool(getattr(args, "allow_legacy_claim", False)),
             utterance_id=getattr(args, "utterance_id", None),
             no_embed=bool(args.no_embed),
@@ -9080,6 +11132,7 @@ def cmd_record_order(args: argparse.Namespace) -> None:
             origin_db=args.origin_db or "",
             origin_id=args.origin_id,
             verify_origin=bool(args.verify_origin),
+            verify_session_log=(getattr(args, "verify_session_log", "") or ""),
             allow_legacy_claim=bool(getattr(args, "allow_legacy_claim", False)),
             source_object_id=args.source_object_id,
             utterance_id=getattr(args, "utterance_id", None),
@@ -9101,9 +11154,11 @@ def cmd_record_order(args: argparse.Namespace) -> None:
             currency=args.currency or "",
             valid_until=args.valid_until,
             source_ref=args.source_ref or f"owner:{today}",
+            consent_slot=(getattr(args, "consent_slot", "") or ""),
             origin_db=args.origin_db or "",
             origin_id=args.origin_id,
             verify_origin=bool(args.verify_origin),
+            verify_session_log=(getattr(args, "verify_session_log", "") or ""),
             allow_legacy_claim=bool(getattr(args, "allow_legacy_claim", False)),
             source_object_id=args.source_object_id,
             utterance_id=getattr(args, "utterance_id", None),
@@ -11167,8 +13222,11 @@ def build_parser() -> argparse.ArgumentParser:
     wc.add_argument("--origin-db", default="")
     wc.add_argument("--origin-id", default=None)
     wc.add_argument("--verify-origin", action="store_true")
+    wc.add_argument("--verify-session-log", default="")
     wc.add_argument("--allow-legacy-claim", action="store_true")
     wc.add_argument("--utterance-id", type=int, default=None)
+    wc.add_argument("--approval-id", type=int, default=None)
+    wc.add_argument("--approval-token", default="")
     wc.add_argument("--dry-run", action="store_true")
     wc.set_defaults(func=cmd_write_claim)
 
@@ -11302,6 +13360,7 @@ def build_parser() -> argparse.ArgumentParser:
     wp.add_argument("--origin-db", default="")
     wp.add_argument("--origin-id", default=None)
     wp.add_argument("--verify-origin", action="store_true")
+    wp.add_argument("--verify-session-log", default="")
     wp.add_argument("--allow-legacy-claim", action="store_true")
     wp.add_argument("--utterance-id", type=int, default=None)
     wp.add_argument("--approval-id", type=int, default=None)
@@ -11322,6 +13381,12 @@ def build_parser() -> argparse.ArgumentParser:
     wrel.add_argument("--reason", default="")
     wrel.add_argument("--approval-id", type=int, default=None)
     wrel.add_argument("--approval-token", default="")
+    wrel.add_argument("--auth-id", default=None)
+    wrel.add_argument("--auth-verbatim", default="")
+    wrel.add_argument("--origin-db", default="")
+    wrel.add_argument("--origin-id", default=None)
+    wrel.add_argument("--verify-origin", action="store_true")
+    wrel.add_argument("--verify-session-log", default="")
     wrel.set_defaults(func=cmd_write_relation)
 
     rrel = sub.add_parser("retract-relation", help="Retract one typed edge (status=retracted, never deleted)")
@@ -11337,6 +13402,7 @@ def build_parser() -> argparse.ArgumentParser:
     rrel.add_argument("--origin-db", default="")
     rrel.add_argument("--origin-id", default=None)
     rrel.add_argument("--verify-origin", action="store_true")
+    rrel.add_argument("--verify-session-log", default="")
     rrel.set_defaults(func=cmd_retract_relation)
 
     # migrate
@@ -11349,7 +13415,17 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Backup destination file (must not exist) or directory outside any git repository")
     mg.set_defaults(func=cmd_migrate)
 
-    # verify-origin
+    # verify-holds-audit (M1)
+    vha = sub.add_parser(
+        "verify-holds-audit",
+        help="Scan unpromoted legacy stops across claims/decisions/tasks and mark holds_audit_status='verified' after migration",
+    )
+    vha.add_argument("--note", default="")
+    vha.add_argument("--confirm-no-missing-holds", action="store_true")
+    vha.add_argument("--dry-run", action="store_true")
+    vha.set_defaults(func=cmd_verify_holds_audit)
+
+    # verify-origin / verify-session-log
     vo = sub.add_parser(
         "verify-origin",
         help="Verify a stored record (object_id, hold:N, approval:N, or utterance:N) against its origin DB",
@@ -11357,6 +13433,14 @@ def build_parser() -> argparse.ArgumentParser:
     vo.add_argument("--id", required=True)
     vo.add_argument("--allow-legacy-claim", action="store_true")
     vo.set_defaults(func=cmd_verify_origin)
+
+    vsl = sub.add_parser(
+        "verify-session-log",
+        help="Verify a stored record (approval:N, hold:N, utterance:N, or object_id) against a trusted owner session JSONL transcript",
+    )
+    vsl.add_argument("--id", required=True)
+    vsl.add_argument("--session-log", required=True)
+    vsl.set_defaults(func=cmd_verify_session_log)
 
     # record-utterance
     ru = sub.add_parser(
@@ -11371,6 +13455,7 @@ def build_parser() -> argparse.ArgumentParser:
     ru.add_argument("--origin-db", default="")
     ru.add_argument("--origin-id", default=None)
     ru.add_argument("--verify-origin", action="store_true")
+    ru.add_argument("--verify-session-log", default="")
     ru.add_argument("--allow-legacy-claim", action="store_true")
     ru.add_argument("--dry-run", action="store_true")
     ru.set_defaults(func=cmd_record_utterance)
@@ -11391,6 +13476,7 @@ def build_parser() -> argparse.ArgumentParser:
     rr.add_argument("--origin-db", default="")
     rr.add_argument("--origin-id", default=None)
     rr.add_argument("--verify-origin", action="store_true")
+    rr.add_argument("--verify-session-log", default="")
     rr.add_argument("--close-status", default=None, choices=["done", "cancelled"])
     rr.add_argument("--outcome", default="")
     rr.add_argument("--no-embed", action="store_true")
@@ -11418,6 +13504,7 @@ def build_parser() -> argparse.ArgumentParser:
     oo.add_argument("--origin-db", default="")
     oo.add_argument("--origin-id", default=None)
     oo.add_argument("--verify-origin", action="store_true")
+    oo.add_argument("--verify-session-log", default="")
     oo.add_argument("--allow-legacy-claim", action="store_true")
     oo.add_argument("--utterance-id", type=int, default=None)
     oo.add_argument("--no-embed", action="store_true", help="Write FTS index only without OpenAI API call")
@@ -11431,6 +13518,9 @@ def build_parser() -> argparse.ArgumentParser:
     ost.add_argument("--items-done", type=int, default=None)
     ost.add_argument("--items-obsolete", type=int, default=None)
     ost.add_argument("--items-cancelled", type=int, default=None)
+    ost.add_argument("--done-items", default=None, help="JSON array of completed item ids/objects")
+    ost.add_argument("--obsolete-items", default=None, help="JSON array of {id, reason} for objectively closed items")
+    ost.add_argument("--cancelled-items", default=None, help="JSON array of {id, reason} for cancelled items")
     ost.add_argument("--obsolete-reason", default=None)
     ost.add_argument("--cancelled-reason", default=None)
     ost.add_argument("--items-total", type=int, default=None)
@@ -11444,6 +13534,7 @@ def build_parser() -> argparse.ArgumentParser:
     ost.add_argument("--origin-db", default="")
     ost.add_argument("--origin-id", default=None)
     ost.add_argument("--verify-origin", action="store_true")
+    ost.add_argument("--verify-session-log", default="")
     ost.add_argument("--link-wf", action="append", default=[])
     ost.add_argument("--unlink-wf", action="append", default=[])
     ost.add_argument("--no-embed", action="store_true")
@@ -11456,6 +13547,9 @@ def build_parser() -> argparse.ArgumentParser:
     co.add_argument("--items-done", type=int, default=None)
     co.add_argument("--items-obsolete", type=int, default=None)
     co.add_argument("--items-cancelled", type=int, default=None)
+    co.add_argument("--done-items", default=None)
+    co.add_argument("--obsolete-items", default=None)
+    co.add_argument("--cancelled-items", default=None)
     co.add_argument("--obsolete-reason", default=None)
     co.add_argument("--cancelled-reason", default=None)
     co.add_argument("--closed-by", default="agent")
@@ -11467,6 +13561,7 @@ def build_parser() -> argparse.ArgumentParser:
     co.add_argument("--origin-db", default="")
     co.add_argument("--origin-id", default=None)
     co.add_argument("--verify-origin", action="store_true")
+    co.add_argument("--verify-session-log", default="")
     co.set_defaults(func=cmd_close_order)
 
     # set-hold / promote-legacy-hold / check-hold / list-holds / lift-hold
@@ -11482,6 +13577,7 @@ def build_parser() -> argparse.ArgumentParser:
     shd.add_argument("--origin-db", default="")
     shd.add_argument("--origin-id", default=None)
     shd.add_argument("--verify-origin", action="store_true")
+    shd.add_argument("--verify-session-log", default="")
     shd.add_argument("--allow-legacy-claim", action="store_true")
     shd.add_argument("--source-object-id", type=int, default=None)
     shd.add_argument("--utterance-id", type=int, default=None)
@@ -11490,9 +13586,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     plh = sub.add_parser(
         "promote-legacy-hold",
-        help="Explicitly promote a pre-governance owner stop claim (e.g. #427, #603) into holds with exact quote verification",
+        help="Explicitly promote a pre-governance owner stop (claim, decision, or task, e.g. #427, #603, #6823) into holds",
     )
-    plh.add_argument("--claim-id", type=int, required=True)
+    plh.add_argument("--source-id", type=int, default=None, help="object_id of legacy claim, decision, or task")
+    plh.add_argument("--claim-id", type=int, default=None, help="legacy alias for --source-id")
     plh.add_argument("--reason", required=True)
     plh.add_argument("--verbatim", required=True)
     plh.add_argument("--project", default="")
@@ -11507,7 +13604,7 @@ def build_parser() -> argparse.ArgumentParser:
     plh.add_argument("--dry-run", action="store_true")
     plh.set_defaults(func=cmd_promote_legacy_hold)
 
-    chd = sub.add_parser("check-hold", help="Fail-closed local offline check for active holds (exit 10 when blocked or unmigrated)")
+    chd = sub.add_parser("check-hold", help="Fail-closed local offline check for active holds (exit 10 when blocked, pending audit, or unmigrated)")
     chd.add_argument("--operation", default="all")
     chd.add_argument("--project", default="")
     chd.add_argument("--all-projects", action="store_true")
@@ -11518,10 +13615,11 @@ def build_parser() -> argparse.ArgumentParser:
     lhd.add_argument("--all", action="store_true")
     lhd.set_defaults(func=cmd_list_holds)
 
-    lfh = sub.add_parser("lift-hold", help="Lift an active hold (owner holds require explicit --actor owner and verifiable newer owner release)")
+    lfh = sub.add_parser("lift-hold", help="Lift an active hold fully or partially (owner holds require explicit --actor owner and verified strictly newer release)")
     lfh.add_argument("--id", type=int, required=True)
     lfh.add_argument("--reason", required=True)
     lfh.add_argument("--verbatim", required=True)
+    lfh.add_argument("--operations", default="", help="Optional comma-separated subset of operations for partial lift")
     lfh.add_argument("--actor", default="agent", choices=["owner", "megaorchestrator", "agent"])
     lfh.add_argument("--source-ref", default="")
     lfh.add_argument("--approval-id", type=int, default=None)
@@ -11531,6 +13629,7 @@ def build_parser() -> argparse.ArgumentParser:
     lfh.add_argument("--origin-db", default="")
     lfh.add_argument("--origin-id", default=None)
     lfh.add_argument("--verify-origin", action="store_true")
+    lfh.add_argument("--verify-session-log", default="")
     lfh.add_argument("--dry-run", action="store_true")
     lfh.set_defaults(func=cmd_lift_hold)
 
@@ -11547,16 +13646,18 @@ def build_parser() -> argparse.ArgumentParser:
     ca.add_argument("--currency", default="")
     ca.add_argument("--valid-until", type=parse_effective_from, default=None)
     ca.add_argument("--source-ref", default="")
+    ca.add_argument("--consent-slot", default="", help="Optional disambiguator for multiple distinct consents in one utterance")
     ca.add_argument("--origin-db", default="")
     ca.add_argument("--origin-id", default=None)
     ca.add_argument("--verify-origin", action="store_true")
+    ca.add_argument("--verify-session-log", default="")
     ca.add_argument("--allow-legacy-claim", action="store_true")
     ca.add_argument("--source-object-id", type=int, default=None)
     ca.add_argument("--utterance-id", type=int, default=None)
     ca.add_argument("--dry-run", action="store_true")
     ca.set_defaults(func=cmd_create_approval)
 
-    ra = sub.add_parser("reserve-approval", help="Atomically reserve an available approval with project, operation, and params checks")
+    ra = sub.add_parser("reserve-approval", help="Atomically reserve an available verified approval with project, operation, and params checks")
     ra.add_argument("--id", type=int, required=True)
     ra.add_argument("--by", required=True, help="Session or agent identifier claiming this approval")
     ra.add_argument("--project", default="")
@@ -11614,12 +13715,14 @@ def build_parser() -> argparse.ArgumentParser:
     ro.add_argument("--params", default="{}")
     ro.add_argument("--max-amount", type=float, default=None)
     ro.add_argument("--currency", default="")
+    ro.add_argument("--consent-slot", default="")
     ro.add_argument("--source-session", default="")
     ro.add_argument("--source-ref", default="")
     ro.add_argument("--delivered-by", default="")
     ro.add_argument("--origin-db", default="")
     ro.add_argument("--origin-id", default=None)
     ro.add_argument("--verify-origin", action="store_true")
+    ro.add_argument("--verify-session-log", default="")
     ro.add_argument("--allow-legacy-claim", action="store_true")
     ro.add_argument("--source-object-id", type=int, default=None)
     ro.add_argument("--utterance-id", type=int, default=None)

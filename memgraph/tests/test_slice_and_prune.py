@@ -159,7 +159,7 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         old = self._claim("rule", "Старое правило", 5)
         new = self._claim("rule", "Новое правило", 1)
         self._claim("rule", "Просроченное правило", 3, valid_until=self.now - 10)
-        MEMGRAPH.add_relation(self.db, new, "supersedes", old)
+        MEMGRAPH.add_relation(self.db, new, "supersedes", old, allow_owner_override=True)
 
         text = MEMGRAPH.render_startup_slice(self.db)
 
@@ -740,7 +740,41 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         old = self._claim("rule", "Старое правило", 5)
         new = self._claim("rule", f"Новое правило взамен #{old}", 1)
         edge = ("--source", str(new), "--relation", "supersedes", "--target", str(old))
-        owner_edge = (*edge, "--actor", "owner", "--reason", "newer owner rule replaces old")
+        log_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(log_dir.cleanup)
+        log_file = Path(log_dir.name) / "owner-session.jsonl"
+        ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now + 60))
+        log_file.write_text(
+            json.dumps({
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "created_at": ts_iso,
+                "content": f"Новое правило взамен #{old}",
+            }, ensure_ascii=False)
+            + "\n"
+            + json.dumps({
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "created_at": ts_iso,
+                "content": f"Восстанови правило #{old}, замена была ошибочной.",
+            }, ensure_ascii=False)
+            + "\n",
+            encoding="utf-8",
+        )
+        old_env = os.environ.get("MEMGRAPH_TEST_SESSION_LOG_ROOT")
+        os.environ["MEMGRAPH_TEST_SESSION_LOG_ROOT"] = log_dir.name
+        self.addCleanup(
+            lambda: os.environ.pop("MEMGRAPH_TEST_SESSION_LOG_ROOT", None)
+            if old_env is None
+            else os.environ.__setitem__("MEMGRAPH_TEST_SESSION_LOG_ROOT", old_env)
+        )
+        owner_edge = (
+            *edge,
+            "--actor", "owner",
+            "--reason", "newer owner rule replaces old",
+            "--verify-session-log", str(log_file),
+            "--auth-verbatim", f"Новое правило взамен #{old}",
+        )
         # Agent cannot link supersedes onto an owner rule
         _, code_wr = self._run_cli_expect_exit("write-relation", *edge)
         self.assertEqual(code_wr, 3)
@@ -749,20 +783,14 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         err, code = self._run_cli_expect_exit("retract-relation", *edge)
         self.assertEqual(code, 3)
         self.assertIn("authority violation", err["error"])
-        # Owner-authorized retraction requires verifiable authorization (e.g. utterance mentioning target).
-        utt = self._run_cli(
-            "record-utterance",
-            "--actor", "owner",
-            "--source-ref", "owner:2026-12-27",
-            "--verbatim", f"Восстанови правило #{old}, замена была ошибочной.",
-        )
+        # Owner-authorized retraction requires externally verified owner authorization.
         self.assertEqual(
             self._run_cli(
                 "retract-relation",
                 *edge,
                 "--actor", "owner",
                 "--reason", "mistaken supersede edge",
-                "--auth-id", utt["utterance_ref"],
+                "--verify-session-log", str(log_file),
                 "--auth-verbatim", f"Восстанови правило #{old}, замена была ошибочной.",
             )["retracted"],
             1,
@@ -803,7 +831,7 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
                 " VALUES (?,?,?,'',1,?)", (self._object("view", name, self.now), name, name, query))
         MEMGRAPH.add_relation(self.db, self._decision("новое"), "supersedes",
                               self._decision("заменённое", "superseded"))
-        MEMGRAPH.add_relation(self.db, ids[1], "supersedes", ids[0])
+        MEMGRAPH.add_relation(self.db, ids[1], "supersedes", ids[0], allow_owner_override=True)
 
         hits = self._run_cli("policy", "запись")["hits"]
         self.assertEqual([(h["object_id"], h["status"], h.get("invalidated_by")) for h in hits],

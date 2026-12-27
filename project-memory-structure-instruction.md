@@ -519,7 +519,14 @@ before opening more implementation work.
 
 ## Role Cycle
 
-For every non-trivial logical task:
+Distinguish three work categories explicitly:
+- **Non-trivial software development and high-risk work** (production code, money, security, data loss, build/deploy/auth/DB/scheduler boundaries): full cycle below.
+- **Approved research or prototypes**: only the roles needed by the approved scope.
+- **Ordinary operational tasks** (vacancy selection, messaging, creative/content choices): do not impose the full software-engineering role cycle where it does not apply.
+
+An agent's own choice NEVER downgrades a non-trivial code or high-risk task into a simplified category to skip verification or independent review.
+
+For every non-trivial code or high-risk logical task:
 
 ```txt
 orchestrator -> task-spec-freezer -> coder -> integration test runner ->
@@ -528,9 +535,7 @@ logical reviewer-lead
 ```
 
 The cycle ends only on a real blocker or after the declared logical block is
-verified, reviewed, recorded, committed and pushed. High-risk work (money,
-security, data loss, or the boundaries named above) uses the full cycle; a
-prototype or research task may use only the roles that its accepted scope needs.
+verified, reviewed, recorded, committed and pushed.
 
 ## Role Boundaries
 

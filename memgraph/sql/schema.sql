@@ -32,7 +32,8 @@ CREATE TABLE meta (
 
 INSERT INTO meta(key, value) VALUES
   ('schema_version', '3'),
-  ('governance_schema_version', '2'),
+  ('governance_schema_version', '3'),
+  ('holds_audit_status', 'verified'),
   ('storage', 'sqlite-memory-graph'),
   ('raw_layer', 'enabled'),
   ('operational_layer', 'enabled'),
@@ -631,9 +632,11 @@ CREATE TABLE IF NOT EXISTS owner_utterances (
   source_session TEXT NOT NULL DEFAULT '',
   source_ref TEXT NOT NULL DEFAULT '',
   full_verbatim TEXT NOT NULL,
+  dedup_key TEXT NOT NULL DEFAULT '',
   delivered_by TEXT NOT NULL DEFAULT '',
   origin_db TEXT NOT NULL DEFAULT '',
   origin_ref TEXT NOT NULL DEFAULT '',
+  session_log_ref TEXT NOT NULL DEFAULT '',
   verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
     verification_level IN ('verified', 'declared', 'legacy')
   ),
@@ -644,6 +647,8 @@ CREATE TABLE IF NOT EXISTS owner_utterances (
 );
 CREATE INDEX IF NOT EXISTS idx_utterances_origin ON owner_utterances(origin_db, origin_ref)
   WHERE origin_db != '' AND origin_ref != '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_utterances_dedup ON owner_utterances(dedup_key)
+  WHERE dedup_key != '';
 
 CREATE TABLE IF NOT EXISTS record_provenance (
   object_id INTEGER PRIMARY KEY REFERENCES objects(id) ON DELETE CASCADE,
@@ -657,6 +662,7 @@ CREATE TABLE IF NOT EXISTS record_provenance (
   origin_db TEXT NOT NULL DEFAULT '',
   origin_id INTEGER,
   origin_ref TEXT NOT NULL DEFAULT '',
+  session_log_ref TEXT NOT NULL DEFAULT '',
   utterance_id INTEGER REFERENCES owner_utterances(id) ON DELETE SET NULL,
   verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
     verification_level IN ('verified', 'declared', 'legacy')
@@ -686,6 +692,12 @@ CREATE TABLE IF NOT EXISTS task_meta (
   items_done INTEGER NOT NULL DEFAULT 0,
   items_obsolete INTEGER NOT NULL DEFAULT 0,
   items_cancelled INTEGER NOT NULL DEFAULT 0,
+  done_items_json TEXT NOT NULL DEFAULT '[]'
+    CHECK (json_valid(done_items_json) AND json_type(done_items_json) = 'array'),
+  obsolete_items_json TEXT NOT NULL DEFAULT '[]'
+    CHECK (json_valid(obsolete_items_json) AND json_type(obsolete_items_json) = 'array'),
+  cancelled_items_json TEXT NOT NULL DEFAULT '[]'
+    CHECK (json_valid(cancelled_items_json) AND json_type(cancelled_items_json) = 'array'),
   obsolete_reason TEXT NOT NULL DEFAULT '',
   cancelled_reason TEXT NOT NULL DEFAULT '',
   closed_reason TEXT NOT NULL DEFAULT '',
@@ -718,6 +730,7 @@ CREATE TABLE IF NOT EXISTS holds (
   origin_db TEXT NOT NULL DEFAULT '',
   origin_id INTEGER,
   origin_ref TEXT NOT NULL DEFAULT '',
+  session_log_ref TEXT NOT NULL DEFAULT '',
   utterance_id INTEGER REFERENCES owner_utterances(id) ON DELETE SET NULL,
   verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
     verification_level IN ('verified', 'declared', 'legacy')
@@ -731,6 +744,8 @@ CREATE TABLE IF NOT EXISTS holds (
   lifted_origin_db TEXT NOT NULL DEFAULT '',
   lifted_origin_ref TEXT NOT NULL DEFAULT '',
   lifted_by_approval_id INTEGER,
+  partial_lifts_json TEXT NOT NULL DEFAULT '[]'
+    CHECK (json_valid(partial_lifts_json) AND json_type(partial_lifts_json) = 'array'),
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -748,10 +763,12 @@ CREATE TABLE IF NOT EXISTS approvals (
     CHECK (json_valid(params_json) AND json_type(params_json) = 'object'),
   question_text TEXT NOT NULL,
   owner_answer_verbatim TEXT NOT NULL,
+  consent_key TEXT NOT NULL DEFAULT '',
   source_ref TEXT NOT NULL DEFAULT '',
   origin_db TEXT NOT NULL DEFAULT '',
   origin_id INTEGER,
   origin_ref TEXT NOT NULL DEFAULT '',
+  session_log_ref TEXT NOT NULL DEFAULT '',
   utterance_id INTEGER REFERENCES owner_utterances(id) ON DELETE SET NULL,
   verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
     verification_level IN ('verified', 'declared', 'legacy')
@@ -766,6 +783,8 @@ CREATE TABLE IF NOT EXISTS approvals (
   reserved_by TEXT NOT NULL DEFAULT '',
   reserved_at INTEGER,
   reservation_token TEXT NOT NULL DEFAULT '',
+  execution_claimed_at INTEGER,
+  execution_claimed_by TEXT NOT NULL DEFAULT '',
   resolved_at INTEGER,
   resolution_note TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL,
@@ -778,3 +797,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_approvals_unique_origin
 CREATE UNIQUE INDEX IF NOT EXISTS idx_approvals_unique_source
   ON approvals(source_object_id)
   WHERE source_object_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_approvals_unique_consent_key
+  ON approvals(consent_key)
+  WHERE consent_key != '';

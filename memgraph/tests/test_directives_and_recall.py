@@ -158,11 +158,11 @@ class DirectivesAndRecallTests(EndToEndLifecycleTests):
         # Excluded records: superseded, invalidated, expired, retired, ordinary decision, non-rule claim
         excluded: List[int] = []
         sup_pol = self._policy("superseded-pol", "Заменённая политика", age_days=20)
-        MEMGRAPH.add_relation(self.db, next(iter(live_texts)), "supersedes", sup_pol)
+        MEMGRAPH.add_relation(self.db, next(iter(live_texts)), "supersedes", sup_pol, allow_owner_override=True)
         excluded.append(sup_pol)
         excluded.append(self._policy("retired-pol", "Закрытая политика", status="retired", age_days=20))
         inv_rule = self._rule("Отменённое правило", age_days=20)
-        MEMGRAPH.add_relation(self.db, next(iter(live_texts)), "invalidates", inv_rule)
+        MEMGRAPH.add_relation(self.db, next(iter(live_texts)), "invalidates", inv_rule, allow_owner_override=True)
         excluded.append(inv_rule)
         excluded.append(self._rule("Просроченное правило", age_days=5, valid_until=self.now - 10))
         excluded.append(self._rule("Обычный факт, не правило", claim_type="fact", age_days=1))
