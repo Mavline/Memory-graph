@@ -32,7 +32,7 @@ CREATE TABLE meta (
 
 INSERT INTO meta(key, value) VALUES
   ('schema_version', '3'),
-  ('governance_schema_version', '1'),
+  ('governance_schema_version', '2'),
   ('storage', 'sqlite-memory-graph'),
   ('raw_layer', 'enabled'),
   ('operational_layer', 'enabled'),
@@ -622,9 +622,29 @@ CREATE TABLE extraction_cache (
 );
 
 -- ===========================================================================
--- 7.25 Governance layer (WF-17): provenance, operational orders, holds, approvals
--- Additive tables: safe to create on existing v1/v2 DBs without altering core tables.
+-- 7.25 Governance layer (WF-17): utterances, provenance, operational orders, holds, approvals
+-- Additive tables: safe to create on existing v1/v2/v3 DBs without altering core tables.
 -- ===========================================================================
+CREATE TABLE IF NOT EXISTS owner_utterances (
+  id INTEGER PRIMARY KEY,
+  actor TEXT NOT NULL DEFAULT 'owner' CHECK (actor IN ('owner')),
+  source_session TEXT NOT NULL DEFAULT '',
+  source_ref TEXT NOT NULL DEFAULT '',
+  full_verbatim TEXT NOT NULL,
+  delivered_by TEXT NOT NULL DEFAULT '',
+  origin_db TEXT NOT NULL DEFAULT '',
+  origin_ref TEXT NOT NULL DEFAULT '',
+  verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
+    verification_level IN ('verified', 'declared', 'legacy')
+  ),
+  verified_at INTEGER,
+  recorded_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_utterances_origin ON owner_utterances(origin_db, origin_ref)
+  WHERE origin_db != '' AND origin_ref != '';
+
 CREATE TABLE IF NOT EXISTS record_provenance (
   object_id INTEGER PRIMARY KEY REFERENCES objects(id) ON DELETE CASCADE,
   actor TEXT NOT NULL CHECK (actor IN ('owner', 'megaorchestrator', 'agent', 'system', 'legacy')),
@@ -636,6 +656,8 @@ CREATE TABLE IF NOT EXISTS record_provenance (
   delivered_by TEXT NOT NULL DEFAULT '',
   origin_db TEXT NOT NULL DEFAULT '',
   origin_id INTEGER,
+  origin_ref TEXT NOT NULL DEFAULT '',
+  utterance_id INTEGER REFERENCES owner_utterances(id) ON DELETE SET NULL,
   verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
     verification_level IN ('verified', 'declared', 'legacy')
   ),
@@ -646,6 +668,10 @@ CREATE TABLE IF NOT EXISTS record_provenance (
 CREATE INDEX IF NOT EXISTS idx_provenance_actor ON record_provenance(actor, verification_level);
 CREATE INDEX IF NOT EXISTS idx_provenance_origin ON record_provenance(origin_db, origin_id)
   WHERE origin_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_provenance_origin_ref ON record_provenance(origin_db, origin_ref)
+  WHERE origin_db != '' AND origin_ref != '';
+CREATE INDEX IF NOT EXISTS idx_provenance_utterance ON record_provenance(utterance_id)
+  WHERE utterance_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS task_meta (
   task_object_id INTEGER PRIMARY KEY REFERENCES objects(id) ON DELETE CASCADE,
@@ -659,6 +685,9 @@ CREATE TABLE IF NOT EXISTS task_meta (
   items_total INTEGER,
   items_done INTEGER NOT NULL DEFAULT 0,
   items_obsolete INTEGER NOT NULL DEFAULT 0,
+  items_cancelled INTEGER NOT NULL DEFAULT 0,
+  obsolete_reason TEXT NOT NULL DEFAULT '',
+  cancelled_reason TEXT NOT NULL DEFAULT '',
   closed_reason TEXT NOT NULL DEFAULT '',
   closed_by TEXT NOT NULL DEFAULT '',
   updated_at INTEGER NOT NULL
@@ -684,10 +713,12 @@ CREATE TABLE IF NOT EXISTS holds (
   release_condition TEXT NOT NULL DEFAULT 'explicit_owner_release',
   valid_until INTEGER,
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'lifted', 'expired')),
-  actor TEXT NOT NULL DEFAULT 'owner' CHECK (actor IN ('owner', 'megaorchestrator')),
+  actor TEXT NOT NULL DEFAULT 'megaorchestrator' CHECK (actor IN ('owner', 'megaorchestrator')),
   source_ref TEXT NOT NULL DEFAULT '',
   origin_db TEXT NOT NULL DEFAULT '',
   origin_id INTEGER,
+  origin_ref TEXT NOT NULL DEFAULT '',
+  utterance_id INTEGER REFERENCES owner_utterances(id) ON DELETE SET NULL,
   verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
     verification_level IN ('verified', 'declared', 'legacy')
   ),
@@ -697,16 +728,22 @@ CREATE TABLE IF NOT EXISTS holds (
   lifted_reason TEXT NOT NULL DEFAULT '',
   lifted_verbatim TEXT NOT NULL DEFAULT '',
   lifted_source_ref TEXT NOT NULL DEFAULT '',
+  lifted_origin_db TEXT NOT NULL DEFAULT '',
+  lifted_origin_ref TEXT NOT NULL DEFAULT '',
+  lifted_by_approval_id INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_holds_status ON holds(status, valid_until);
+CREATE INDEX IF NOT EXISTS idx_holds_origin_ref ON holds(origin_db, origin_ref)
+  WHERE origin_db != '' AND origin_ref != '';
 
 CREATE TABLE IF NOT EXISTS approvals (
   id INTEGER PRIMARY KEY,
   source_object_id INTEGER REFERENCES objects(id) ON DELETE SET NULL,
   project TEXT NOT NULL DEFAULT '',
   action TEXT NOT NULL,
+  operation TEXT NOT NULL DEFAULT '',
   params_json TEXT NOT NULL DEFAULT '{}'
     CHECK (json_valid(params_json) AND json_type(params_json) = 'object'),
   question_text TEXT NOT NULL,
@@ -714,6 +751,8 @@ CREATE TABLE IF NOT EXISTS approvals (
   source_ref TEXT NOT NULL DEFAULT '',
   origin_db TEXT NOT NULL DEFAULT '',
   origin_id INTEGER,
+  origin_ref TEXT NOT NULL DEFAULT '',
+  utterance_id INTEGER REFERENCES owner_utterances(id) ON DELETE SET NULL,
   verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
     verification_level IN ('verified', 'declared', 'legacy')
   ),
@@ -733,3 +772,9 @@ CREATE TABLE IF NOT EXISTS approvals (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, valid_until);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_approvals_unique_origin
+  ON approvals(origin_db, origin_ref)
+  WHERE origin_db != '' AND origin_ref != '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_approvals_unique_source
+  ON approvals(source_object_id)
+  WHERE source_object_id IS NOT NULL;

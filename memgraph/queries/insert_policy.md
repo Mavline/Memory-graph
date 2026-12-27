@@ -20,10 +20,11 @@ Adds a new policy row, optionally superseding an older one.
 - `--effective-from` — epoch seconds; defaults to `now`.
 - `--source-file` — the repo-relative file where the policy is defined (e.g. `CLAUDE.md`, `AGENTS.md`, `memory-bank/agents/README.md`).
 - `--text` — the full policy text.
-- `--retires <object_id>` — optional; the `object_id` that `policy` and `recall` print; marks the target policy as `superseded` with `retired_at=now` and `retirement_reason=<supplied or default>`, and records a `supersedes` edge.
-- `--retirement-reason` — override the default reason string.
-- `--actor` — must be `owner` (default; non-owner actors are rejected with exit code 3).
-- `--source-session`, `--source-ref`, `--verbatim`, `--permanence-reason`, `--delivered-by`, `--origin-db`, `--origin-id`, `--verify-origin` — provenance metadata stored in `record_provenance`; `--verify-origin` verifies verbatim text against `--origin-db` / `--origin-id` read-only before writing.
+- `--retires <object_id>` — optional; requires non-empty `--retirement-reason`, active/locked target, and `effective_from >= target.effective_from` (locked targets additionally require verifiable authorization).
+- `--retirement-reason` — required when `--retires` is set.
+- `--actor` — MUST be passed explicitly as `--actor owner` (never defaulted; omitted or non-owner values are rejected with exit code 3).
+- `--permanence-reason` — required non-empty justification why this is a permanent standing rule.
+- `--source-session`, `--source-ref`, `--verbatim` (must match `--text` exactly when supplied), `--delivered-by`, `--origin-db`, `--origin-id` (`object:N|hold:N|approval:N|utterance:N`), `--verify-origin`, `--utterance-id`, `--dry-run`.
 
 ## Effect
 

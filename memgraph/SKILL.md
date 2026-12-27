@@ -21,7 +21,7 @@ Repo-local long-term memory lives in `<repo>/.agent/memory.db`. It unifies the l
 
 - `objects` — polymorphic primary key (every policy, decision, claim, run, workflow_task, orchestration_event, review_gate, event, task, chunk, view, entity, generated_view has one `object_id`).
 - Structured tables: `policies`, `runs`, `tranches`, `workflow_tasks`, `workflow_dependencies`, `tasks`, `entities`, `claims`, `decisions`, `events`, `relations`, `review_gates`, `orchestration_events`, `generated_views`, `chunks`, `sources`.
-- Governance tables (additive, schema v3 / governance v1, applied to existing DBs via `memgraph migrate`): `record_provenance` (actor, source, verbatim, origin verification), `task_meta` + `task_workflow_links` (operational orders with partial counts and M:N links to `workflow_tasks`), `holds` (local offline temporary stops/restrictions), `approvals` (transactional one-off consents with atomic reservation).
+- Governance tables (additive, schema v3 / governance v2, applied to existing DBs via `memgraph migrate`): `owner_utterances` (intact original mixed owner messages), `record_provenance` (actor, source, verbatim, utterance link, typed origin verification), `task_meta` + `task_workflow_links` (operational orders with partial done/obsolete/cancelled counts and M:N links to `workflow_tasks`), `holds` (local offline temporary stops/restrictions), `approvals` (transactional one-off consents with origin uniqueness and single-center atomic reservation).
 - `index_docs` — canonical projection used for both FTS and embeddings (`title`, `summary`, `body`, `tags`, `aliases`, `embedding_text`, `embedding_text_hash`).
 - `memory_fts` — FTS5 keyword index over `index_docs`.
 - `memory_vec` — sqlite-vec `FLOAT[512]` index; `rowid = object_id`.
@@ -78,15 +78,17 @@ internal helpers invoked by the wrapper.
 ## Bootstrap a new project
 
 For a project that has no `.agent/memory.db` yet, create one from the canonical
-schema (24 core + 5 governance tables + FTS5 + sqlite-vec@512) before any read/write:
+schema (24 core + 6 governance tables + FTS5 + sqlite-vec@512) before any read/write:
 
     <skill>/venv/bin/python <skill>/scripts/bootstrap.py --target <repo>
 
-For an existing project DB created under schema v1 or v2, run an explicit,
-idempotent additive migration (never run automatically during read-only opens):
+For an existing project DB created under schema v1, v2, or governance v1, run an explicit,
+idempotent additive migration (never run automatically during read-only opens; `--backup`
+refuses to overwrite an existing file and creates unique project-scoped backups when given
+a directory outside any repository):
 
     memgraph/memgraph migrate --dry-run
-    memgraph/memgraph migrate [--backup /path/outside/repo/memory.bak.db]
+    memgraph/memgraph migrate [--backup /path/outside/repo/backups/]
 
 Run once per project (`--force` overwrites, backing up the old DB first).
 `bootstrap.py` only creates the store — it does NOT set up the venv, the `.env`
@@ -113,7 +115,7 @@ The wrapper resolves defaults automatically and invokes from Claude, Codex, or a
 - `SQLITE_VEC_PATH` defaults to the vendored `memgraph/vendor/vec0.<dylib|so|dll>`.
 - `OPENAI_API_KEY` is auto-loaded from `<repo>/.env` if not already exported.
 
-Only `OPENAI_API_KEY` is strictly required, and only for `recall` and embedding-bearing writes. Pure-SQL commands (`session-context`, `directives`, `show`, `next-wf`, `next-run`, `policy`, `entity`, `timeline`, `migrate`, `order-status`, `close-order`, `set-hold`, `check-hold`, `list-holds`, `lift-hold`, `create-approval`, `reserve-approval`, `resolve-approval`, `list-approvals`, `verify-origin`, `recall --archived`) run offline without it. The wrapper reads only `OPENAI_API_KEY` from `<repo>/.env` (never sourcing the full `.env`). Any of the defaults above can be overridden by exporting the corresponding env var before invoking the wrapper.
+Only `OPENAI_API_KEY` is strictly required, and only for `recall` and embedding-bearing writes. Pure-SQL commands (`session-context`, `directives`, `show`, `next-wf`, `next-run`, `policy`, `entity`, `timeline`, `migrate`, `record-utterance`, `order-status`, `close-order`, `set-hold`, `promote-legacy-hold`, `check-hold`, `list-holds`, `lift-hold`, `create-approval`, `reserve-approval`, `resolve-approval`, `list-approvals`, `verify-origin`, `recall --archived`) run offline without it. The wrapper reads only `OPENAI_API_KEY` from `<repo>/.env` (never sourcing the full `.env`). Any of the defaults above can be overridden by exporting the corresponding env var before invoking the wrapper.
 
 ## When to READ (triggers)
 
@@ -180,24 +182,26 @@ Never dump operational instructions, temporary pauses, one-off approvals, or age
 
 | Category | Storage | Commands | Lifecycle |
 |---|---|---|---|
-| Standing owner rule | `policies`, `claim(rule)` | `record-order --category standing_rule`, `write-policy`, `write-claim --type rule --actor owner` | In `directives` until replaced by newer owner words |
-| Operational order | `tasks` + `task_meta` | `open-order`, `order-status`, `close-order` (or `record-order --category operational_order`) | Active until confirmed done/cancelled; leaves active search on `close-order`, stays in `show` and `recall --archived` |
-| Temporary hold / stop | `holds` | `set-hold`, `check-hold`, `list-holds`, `lift-hold` (offline SQL, no API key) | Surfaced FIRST in `session-context`; `check-hold` exits `10` when blocked (fail-closed) |
-| One-off approval | `approvals` | `create-approval`, `reserve-approval`, `resolve-approval`, `list-approvals` (offline SQL) | Atomic `BEGIN IMMEDIATE` reservation prevents double-use; `unknown` blocks retries |
-| Agent decision | `decisions` | `write-decision --actor agent\|megaorchestrator` | Separate from owner rules; engine blocks agent records from superseding/invalidating owner directives |
+| Standing owner rule | `policies`, `claim(rule)` | `record-order --actor owner --category standing_rule`, `write-policy --actor owner --permanence-reason …`, `write-claim --type rule --actor owner --permanence-reason …` | In `directives` until replaced by newer active owner words (explicit `--actor owner` always required; never auto-assigned) |
+| Operational order | `tasks` + `task_meta` | `open-order`, `order-status`, `close-order` (or `record-order --actor owner --category operational_order`) | Active until all items are done, obsolete (with reason), or owner-cancelled; no `--force-partial` and no reducing `items_total`; closing auto-archives linked non-durable agent decisions; reopening clears `closed_at` and restores search index |
+| Temporary hold / stop | `holds` | `set-hold`, `promote-legacy-hold`, `check-hold`, `list-holds`, `lift-hold` (offline SQL, no API key) | Surfaced FIRST in `session-context`; `check-hold` validates operation allowlist and fails closed (`exit 10`) on blocked or unmigrated DBs; lifting an owner hold requires explicit `--actor owner` + verifiable newer owner release |
+| One-off approval | `approvals` | `create-approval --actor owner`, `reserve-approval`, `resolve-approval`, `list-approvals` (offline SQL) | Unique per `(origin_db, origin_ref)`; single-center atomic reservation in origin DB; checks project, operation, holds, amount, and essential `--params`; `unknown` blocks retries |
+| Mixed owner utterance | `owner_utterances` | `record-utterance --actor owner`, `record-order --actor owner --category mixed --parts-json …` | Preserves intact original mixed message; every extracted part is verified against exact complete sentences/quotes (dropping negation fails) |
+| Agent decision | `decisions` | `write-decision --actor agent\|megaorchestrator [--order-id OID] [--durable]` | Separate from owner rules; engine blocks agent records from superseding/invalidating owner directives; non-durable decisions linked to an order archive when the order closes |
 | Knowledge & history | `claims`, `events`, `entities`, `workflow_tasks`, `runs`, `chunks` | `write-claim`, `open-wf`, `wf-status`, `write-review`, `ingest-docs` | Standard recall & prune lifecycle |
 
 ## When to WRITE (triggers)
 
-Every write goes through `memgraph` which handles transactional inserts, provenance (`record_provenance`), and authority checks.
+Every write goes through `memgraph` which handles transactional inserts, provenance (`record_provenance`), and authority checks. Owner authorship (`--actor owner`) is NEVER auto-assigned by any command.
 
-1. **Owner input — choose the right category (`record-order` or dedicated command).**
-   - **Standing rule** (applies permanently): `memgraph record-order --category standing_rule --name "…" --scope orchestration --verbatim "…" --permanence-reason "…"` (or `write-policy` / `write-claim --type rule --actor owner`). Requires explicit owner direction; never invoke on an agent or tranche decision alone.
-   - **Operational order** (tactical task like "check email", "send 7 applications", "close window"): `memgraph open-order --title "…" --verbatim "…" [--items-total N] [--wf WF-N] [--no-embed]`. Update partial counts with `order-status --id ID --items-done D --items-obsolete O --outcome "…"`. Close only after verified completion/cancellation with `close-order --id ID --status done|cancelled --outcome "…"` (refuses `done` while items remain open unless `--force-partial`).
-   - **Temporary hold / stop** ("stop project until decision"): `memgraph set-hold --reason "…" --verbatim "…" --operations all|search,prepare,send,spend [--release-condition "…"] [--valid-until EPOCH]`. Scripts and cron jobs call `memgraph check-hold --operation <op>` (pure local SQL, works offline, exits `10` when blocked, non-zero on DB error). Lift only with `lift-hold --id N --actor owner --reason "…" --verbatim "…"`.
-   - **One-off approval** (spend, irreversible action, opening a window): `memgraph create-approval --action "…" --question "…" --answer "…" [--max-amount N --currency USD]`. Before executing, atomically claim via `reserve-approval --id N --by <session>` (fails if already reserved or blocked by a hold); afterward finalize via `resolve-approval --id N --token <tok> --status consumed|unknown|cancelled --note "…"`.
-   - **Cross-DB origin verification**: when forwarding owner words from the megaorchestrator DB, pass `--origin-db <path> --origin-id <N> --verify-origin` (or run `memgraph verify-origin --id <oid|hold:N|approval:N>`) to prove the verbatim text matches an owner record in the origin DB.
-   - **Controlled reclassification**: to move an old misclassified operational order out of `policies`/`claim(rule)` into `tasks`, use `memgraph reclassify-record --id <oid> --to operational_order --reason "…" [--owner-ref "…"] [--close-status done|cancelled] [--dry-run]` (refuses locked policies and standing prohibitions without `--owner-ref`).
+1. **Owner input — choose the right category (`record-order --actor owner` or dedicated command).**
+   - **Standing rule** (applies permanently): `memgraph record-order --actor owner --category standing_rule --name "…" --scope orchestration --source-ref owner:YYYY-MM-DD --verbatim "…" --permanence-reason "…"` (or `write-policy` / `write-claim --type rule`, all enforcing explicit `--actor owner`, non-empty `--permanence-reason`, exact match between stored rule text and `--verbatim`, and strict origin verification).
+   - **Mixed owner message** (contains standing rule + operational order + hold/approval): `memgraph record-order --actor owner --category mixed --source-ref owner:YYYY-MM-DD --verbatim "<full message>" --parts-json '[...]'` (or `record-utterance --actor owner` then pass `--utterance-id N` on each part). Preserves the full intact original in `owner_utterances` and rejects any part that drops words/negations.
+   - **Operational order** (tactical task like "check email", "send 7 applications", "close window"): `memgraph open-order --actor owner --title "…" --verbatim "…" [--items-total N] [--wf WF-N] [--no-embed]`. Update partial counts with `order-status --id ID --items-done D --items-obsolete O --obsolete-reason "…" --outcome "…"` (reducing `--items-total` is rejected; `--items-cancelled` on owner orders requires verifiable owner cancellation). Close only after all items are accounted for with `close-order --id ID --status done|cancelled --outcome "…"` (no `--force-partial`; also archives non-durable linked agent decisions). Reopening with `order-status --status open` clears `closed_at` and restores `index_docs`.
+   - **Temporary hold / stop** ("stop project until decision"): `memgraph set-hold --actor owner --reason "…" --verbatim "…" --operations all|search,prepare,send,spend,deploy,publish,window_launch,window_close,autonomous_run [--release-condition "…"] [--valid-until EPOCH]`. For pre-governance historical stop claims (e.g. `claim:fact` with verbatim owner quote), promote via `memgraph promote-legacy-hold --claim-id N --reason "…" --verbatim "…"`. Scripts and cron jobs call `memgraph check-hold --operation <op>` (pure local SQL, works offline, validates operation allowlist, exits `10` when blocked OR unmigrated). Lift an owner hold ONLY with `--actor owner` + verifiable newer owner release (`--approval-id`, `--release-record-id`, or `--origin-db … --origin-id … --verify-origin`).
+   - **One-off approval** (spend, irreversible action, opening a window): `memgraph create-approval --actor owner --source-ref … --project <proj> --action "…" --operation <op> --question "…" --answer "…" [--params '{...}'] [--max-amount N --currency USD]`. Unique per `(origin_db, origin_ref)`. Before executing, atomically claim via `reserve-approval --id N --by <session> [--project <proj>] [--operation <op>] [--params '{...}']` (enforces project, operation, holds, amount, essential params, and single-center reservation in origin DB for forwarded `approval:N`); afterward finalize via `resolve-approval --id N --token <tok> --status consumed|unknown|cancelled --note "…"`.
+   - **Cross-DB origin verification**: pass `--origin-db <path> --origin-id <N|object:N|hold:N|approval:N|utterance:N> --verify-origin` (or run `memgraph verify-origin --id <oid|hold:N|approval:N|utterance:N>`). Verifies exact full text / exact `«...»` quote / complete contiguous sentences (never arbitrary substrings), active status, and owner authorship.
+   - **Controlled reclassification**: `memgraph reclassify-record --id <oid> --actor owner --reason "…" (--approval-id AID | --auth-id REF --auth-verbatim "…" | --origin-db PATH --origin-id REF --verify-origin --auth-verbatim "…") [--close-status done|cancelled] [--dry-run]`. Arbitrary unverified strings are rejected.
 2. **Agent architectural/technical decision.** After deciding a non-trivial design point (library choice, schema shape, provider switch, API contract).
    - `memgraph write-decision --title "…" --summary "…" --decision "…" --rationale "…" --consequences "…" [--actor agent|megaorchestrator] [--order-id TASK_OID] [--durable] [--valid-from EPOCH] [--evidence-chunk OBJ_ID] [--relates-to OBJ_ID …]`
    - Engine enforces authority protection: a `decision` can NEVER `supersedes` or `invalidates` a `policy`, `claim(rule)`, or `actor='owner'` record (exit code 3).
@@ -225,7 +229,7 @@ Every write goes through `memgraph` which handles transactional inserts, provena
    - `memgraph write-policy --name "…" --scope orchestration --status active --effective-from EPOCH --source-file owner:YYYY-MM-DD --text "…" [--permanence-reason "…"] [--retires OLD_OID]`
 10. **Relation.** Attach typed edges via `--relates-to <target_id>` or `write-relation` (`supersedes`, `implements`, `contradicts`, `depends_on`, `evidence_for`, `solves`, `caused_by`, `blocks`, `parent_of`, `about`, `mentions`, `relates_to`, `documents`, `changes`, `invalidates`). Engine blocks non-owner records from `supersedes`/`invalidates` against owner directives and requires `--actor owner --reason "…"` on `retract-relation` for such edges.
 
-`--dry-run` previews without writing in `migrate`, `open-order`, `reclassify-record`, `write-decision`, `write-claim`, `write-entity`, `open-run`, `open-wf`, `open-tranche`, `update-tranche`, `close-tranche`, `refresh-views`, and `ingest-docs`; check `<command> --help`.
+`--dry-run` previews without mutating the DB in `migrate`, `record-order` (all 5 categories), `record-utterance`, `open-order`, `set-hold`, `promote-legacy-hold`, `lift-hold`, `create-approval`, `reclassify-record`, `write-policy`, `write-decision`, `write-claim`, `write-entity`, `open-run`, `open-wf`, `open-tranche`, `update-tranche`, `close-tranche`, `refresh-views`, and `ingest-docs`; check `<command> --help`.
 
 ## Document ingestion (`ingest-docs`)
 

@@ -87,32 +87,40 @@ orchestration_events(object_id, event_type∈<~35 types>, happened_at, run_id?, 
 generated_views(object_id, view_name UNIQUE, title, body, generated_at, source_query)
 ```
 
-## Governance tables (schema v3 / governance v1 — additive via `memgraph migrate`)
+## Governance tables (schema v3 / governance v2 — additive via `memgraph migrate`)
 
 ```
+owner_utterances(id PK, actor='owner', source_session, source_ref, full_verbatim,
+                 delivered_by, origin_db, origin_ref, verification_level, verified_at?,
+                 recorded_at, created_at, updated_at)
+
 record_provenance(object_id PK, actor∈{owner,megaorchestrator,agent,system,legacy},
                   source_session, source_ref, verbatim_text, scope, permanence_reason,
-                  delivered_by, origin_db, origin_id?, verification_level∈{verified,declared,legacy},
+                  delivered_by, origin_db, origin_id?, origin_ref, utterance_id?,
+                  verification_level∈{verified,declared,legacy},
                   verified_at?, created_at, updated_at)
 
 task_meta(task_object_id PK, kind∈{operational_order,follow_up,maintenance,other},
           executor, scope, expected_outcome, outcome_summary,
-          items_total?, items_done, items_obsolete, closed_reason, closed_by, updated_at)
+          items_total?, items_done, items_obsolete, items_cancelled,
+          obsolete_reason, cancelled_reason, closed_reason, closed_by, updated_at)
 
 task_workflow_links(task_object_id, workflow_task_id, created_at, PK composite)
 
 holds(id PK, source_object_id?, project, operations_json JSON-array, reason, verbatim_text,
       release_condition, valid_until?, status∈{active,lifted,expired},
-      actor∈{owner,megaorchestrator}, source_ref, origin_db, origin_id?,
-      verification_level, verified_at?, started_at, lifted_at?, lifted_reason,
-      lifted_verbatim, lifted_source_ref, created_at, updated_at)
+      actor∈{owner,megaorchestrator}, source_ref, origin_db, origin_id?, origin_ref,
+      utterance_id?, verification_level, verified_at?, started_at, lifted_at?, lifted_reason,
+      lifted_verbatim, lifted_source_ref, lifted_origin_db, lifted_origin_ref,
+      lifted_by_approval_id?, created_at, updated_at)
 
-approvals(id PK, source_object_id?, project, action, params_json JSON-object,
-          question_text, owner_answer_verbatim, source_ref, origin_db, origin_id?,
-          verification_level, verified_at?, max_amount?, currency, valid_until?,
+approvals(id PK, source_object_id?, project, action, operation, params_json JSON-object,
+          question_text, owner_answer_verbatim, source_ref, origin_db, origin_id?, origin_ref,
+          utterance_id?, verification_level, verified_at?, max_amount?, currency, valid_until?,
           status∈{available,reserved,consumed,unknown,cancelled,expired},
           reserved_by, reserved_at?, reservation_token, resolved_at?, resolution_note,
           created_at, updated_at)
+          UNIQUE(origin_db, origin_ref) WHERE origin_db!='' AND origin_ref!=''
 ```
 
 ## Indexing surface (read surface)
@@ -139,7 +147,7 @@ embedding_meta(object_id PK, embedding_text_hash, model, dimensions, embedded_at
 
 ```
 schema_version           = 3
-governance_schema_version= 1
+governance_schema_version= 2
 storage                  = sqlite-memory-graph
 embedding_provider       = openai
 embedding_model          = text-embedding-3-small

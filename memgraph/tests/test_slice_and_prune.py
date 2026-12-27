@@ -737,30 +737,53 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
              for status, oid in old.items()}, {status: status for status in old})
 
     def test_a_retracted_edge_written_again_holds_again(self) -> None:
-        old, new = self._claim("rule", "Старое правило", 5), self._claim("rule", "Новое правило", 1)
+        old = self._claim("rule", "Старое правило", 5)
+        new = self._claim("rule", f"Новое правило взамен #{old}", 1)
         edge = ("--source", str(new), "--relation", "supersedes", "--target", str(old))
-        self._run_cli("write-relation", *edge)
+        owner_edge = (*edge, "--actor", "owner", "--reason", "newer owner rule replaces old")
+        # Agent cannot link supersedes onto an owner rule
+        _, code_wr = self._run_cli_expect_exit("write-relation", *edge)
+        self.assertEqual(code_wr, 3)
+        self._run_cli("write-relation", *owner_edge)
         # Agent retraction of a supersedes edge on an owner rule must be rejected.
         err, code = self._run_cli_expect_exit("retract-relation", *edge)
         self.assertEqual(code, 3)
         self.assertIn("authority violation", err["error"])
-        # Owner-authorized retraction with reason succeeds and restores the rule.
+        # Owner-authorized retraction requires verifiable authorization (e.g. utterance mentioning target).
+        utt = self._run_cli(
+            "record-utterance",
+            "--actor", "owner",
+            "--source-ref", "owner:2026-12-27",
+            "--verbatim", f"Восстанови правило #{old}, замена была ошибочной.",
+        )
         self.assertEqual(
             self._run_cli(
-                "retract-relation", *edge, "--actor", "owner", "--reason", "mistaken supersede edge"
+                "retract-relation",
+                *edge,
+                "--actor", "owner",
+                "--reason", "mistaken supersede edge",
+                "--auth-id", utt["utterance_ref"],
+                "--auth-verbatim", f"Восстанови правило #{old}, замена была ошибочной.",
             )["retracted"],
             1,
         )
         self.assertIn("Старое правило", MEMGRAPH.render_startup_slice(self.db))
 
-        self._run_cli("write-relation", *edge)
+        self._run_cli("write-relation", *owner_edge)
 
         self.assertNotIn("Старое правило", MEMGRAPH.render_startup_slice(self.db))
         self.assertEqual(self.db.execute("SELECT status, retracted_at FROM relations").fetchall(),
                          [("active", None)])
-        with self.assertRaises(sqlite3.IntegrityError):  # was reported as written
-            self._run_cli("write-relation", "--source", str(old), "--relation", "supersedes",
-                          "--target", str(old))
+        # Older/self record cannot supersede itself (rejected by authority freshness check)
+        _, self_code = self._run_cli_expect_exit(
+            "write-relation",
+            "--source", str(old),
+            "--relation", "supersedes",
+            "--target", str(old),
+            "--actor", "owner",
+            "--reason", "invalid self supersede",
+        )
+        self.assertEqual(self_code, 3)
 
     def test_every_reader_hides_a_policy_replaced_through_an_edge(self) -> None:
         ids = []
@@ -806,11 +829,23 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
 
     def test_a_policy_is_retired_by_the_number_that_policy_prints(self) -> None:
         self._claim("fact", "so that object ids and policy row ids differ", 1)
-        text = ("--scope", "memory", "--source-file", "x", "--text", "запись")
+        text = (
+            "--scope", "memory",
+            "--source-file", "owner:2026-12-27",
+            "--text", "запись",
+            "--actor", "owner",
+            "--permanence-reason", "постоянное правило владельца",
+        )
         with mock.patch.object(MEMGRAPH, "call_embed", return_value=[0.0]):
             old = self._run_cli("write-policy", "--name", "каждый шаг", *text)["object_id"]
-            self._run_cli_expect_exit("write-policy", "--name", "этапы", "--retires", "1", *text)
-            new = self._run_cli("write-policy", "--name", "этапы", "--retires", str(old), *text)
+            self._run_cli_expect_exit(
+                "write-policy", "--name", "этапы", "--retires", "1",
+                "--retirement-reason", "неверный id", *text,
+            )
+            new = self._run_cli(
+                "write-policy", "--name", "этапы", "--retires", str(old),
+                "--retirement-reason", "владелец заменил правило", *text,
+            )
         self.assertEqual(new["retired"], "каждый шаг")
         self.assertEqual([(h["policy_name"], h["status"]) for h in self._run_cli("policy", "запись")["hits"]],
                          [("этапы", "active"), ("каждый шаг", "superseded")])

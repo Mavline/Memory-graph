@@ -20,7 +20,7 @@ The unique key is `(source_object_id, relation, target_object_id)`. Re-inserts a
 
 Self-edges are allowed only for `relates_to` and `mentions` (enforced by CHECK). For everything else, `source != target`.
 
-**Authority protection**: `write-relation` (and embedded `--relation` in `write-decision` / `write-claim`) rejects `supersedes` and `invalidates` edges whose target is an owner-authority record (`policy`, `claim(rule)`, or `record_provenance.actor='owner'`) unless the source is itself an owner `policy` or `claim(rule)`. Likewise, `retract-relation` on a `supersedes`/`invalidates` edge targeting an owner directive requires `--actor owner --reason "..."`. To reclassify a misclassified operational task out of `policies`/`claim(rule)`, use `reclassify-record`.
+**Authority protection**: `write-relation` (and embedded `--relation` in `write-decision` / `write-claim`) rejects `supersedes` and `invalidates` edges targeting an owner-authority record (`policy`, `claim(rule)`, or `record_provenance.actor='owner'`) unless `--actor owner` and `--reason` are explicitly provided, the source is an **active, live, newer** owner `policy` or `claim(rule)`, and specificity is verified (`retires_policy_id`, targeted `--approval-id`, or explicit target reference in source text). Likewise, `retract-relation` on such edges requires `--actor owner`, `--reason`, and verifiable owner authorization (`--approval-id`, `--auth-id` + `--auth-verbatim`, or `--verify-origin`). To reclassify a misclassified operational task out of `policies`/`claim(rule)`, use `reclassify-record` with verifiable owner authorization.
 
 ## Common patterns
 

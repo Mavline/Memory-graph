@@ -24,8 +24,8 @@ For gotchas, invariants, facts, risks, observations, assumptions, constraints, r
 - `--valid-from`, `--valid-until` — epoch seconds.
 - `--evidence-chunk <object_id>` — pointer to a `chunks.object_id`.
 - `--relates-to <object_id> [--relation about]` — typed edges (authority-checked: non-owner claims cannot `supersedes` or `invalidates` owner policies/rules).
-- `--actor` — `owner` (required for `--type rule`), `megaorchestrator`, or `agent` (default for non-rule claims).
-- `--source-session`, `--source-ref`, `--verbatim`, `--scope`, `--permanence-reason`, `--delivered-by`, `--origin-db`, `--origin-id`, `--verify-origin` — provenance metadata stored in `record_provenance`.
+- `--actor` — default is `agent` for ALL claim types (never auto-assigned to `owner`); `--type rule` strictly requires explicit `--actor owner`, `--permanence-reason`, and `--source-ref` (unified standing-rule validation; `--verbatim` must match `--statement` exactly if supplied).
+- `--source-session`, `--source-ref`, `--verbatim`, `--scope`, `--permanence-reason`, `--delivered-by`, `--origin-db`, `--origin-id`, `--verify-origin`, `--utterance-id` — provenance metadata stored in `record_provenance`.
 
 ## Effect
 
