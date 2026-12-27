@@ -4,19 +4,23 @@ Every row in a structured table has a matching `objects` row whose `object_type`
 
 ## policy
 
-`policies`. Binding rules for the repository. High-privilege — only write on explicit direction. Terminology in summaries must match `CLAUDE.md` wording (`ACCEPTED`, `ACCEPTED with N non-blocking notes`, etc.).
+`policies`. Binding standing owner rules for the repository (`--actor owner` enforced). High-privilege — write ONLY on explicit owner direction for permanent rules; never for transient operational tasks, temporary holds, or agent choices.
 
 ## decision
 
-`decisions`. Architectural or design decisions that shape multiple future tasks. Includes rationale and consequences for auditability.
+`decisions`. Agent/megaorchestrator architectural or design decisions (`--actor agent|megaorchestrator`) that shape future work. Includes rationale and consequences for auditability. Cannot supersede or invalidate owner directives (`policies` or `claim:rule`).
 
 ## claim
 
-`claims`. Narrower facts attached to entities: gotchas, risks, observations, facts, requirements, constraints, assumptions, rules, status.
+`claims`. Narrower facts attached to entities: gotchas, risks, observations, facts, requirements, constraints, assumptions, standing owner `rule` (`--actor owner` only), and status.
 
 ## task
 
-`tasks`. Generic work items. Distinct from `workflow_task`: `tasks` are not part of the orchestration `WF-<N>` sequence (e.g. "investigate customer report", "write migration note").
+`tasks` (+ `task_meta` + `task_workflow_links`). Operational orders and non-WF work items (e.g., "check email", "send 7 applications", "close window"). Never pollutes `directives`; supports M:N links to `workflow_tasks` and partial progress counts (`items_total`, `items_done`, `items_obsolete`). Closed/cancelled tasks drop their search projections via `close-order` so they leave `session-context` and ordinary `recall`, remaining auditable via `show` and `recall --archived`.
+
+## holds & approvals (governance tables outside `objects`)
+
+`holds` stores offline temporary restrictions/project stops (`set-hold`, `check-hold`, `lift-hold`, inspect via `show hold:<id>`). `approvals` stores transactional one-off owner consents (`create-approval`, `reserve-approval`, `resolve-approval`, inspect via `show approval:<id>`). Both work offline without OpenAI API calls and appear at the top of `session-context`.
 
 ## event
 

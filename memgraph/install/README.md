@@ -85,9 +85,9 @@ Without the key, `recall` and every embedding-write fail fast; only
     venv\Scripts\python.exe scripts\bootstrap.py --target <repo>  # Windows
 
 `<repo>` is the project root (use `.` if this folder sits at the root and you
-run from there). It applies the canonical schema (24 tables + FTS5 +
-sqlite-vec@512) into `<repo>/.agent/memory.db`. Refuses to clobber an existing
-DB unless you pass `--force` (which backs up the old one first).
+run from there). It applies the canonical schema (24 core + 5 governance tables
++ FTS5 + sqlite-vec@512) into `<repo>/.agent/memory.db`. Refuses to clobber an
+existing DB unless you pass `--force` (which backs up the old one first).
 
 Bootstrap creates only the empty store. It does not create, look for, or index
 any documents — a project with no `docs/` yet is a valid target, and the empty
@@ -134,8 +134,9 @@ near 2,500 tokens.
 Copy the canonical `memgraph/` over the project's copy, keeping its `venv/` and
 `vendor/`. If the project changed the engine, merge instead of overwriting
 (`git merge-file <project> <old canon> <new canon>`). Nothing from a project copy
-goes back to the canon. Then run the tests, `session-context` and
-`verify-doc-index`.
+goes back to the canon. Then run an explicit additive DB migration if needed
+(`memgraph/memgraph migrate --dry-run` then `memgraph/memgraph migrate`), run
+the tests, `session-context`, `directives --page 1`, and `verify-doc-index`.
 
 ## 6. Verify  (through the wrapper — never scripts/*.py directly)
 

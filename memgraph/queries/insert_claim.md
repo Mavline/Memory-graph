@@ -11,7 +11,7 @@ For gotchas, invariants, facts, risks, observations, assumptions, constraints, r
 - `requirement` — something the spec mandates.
 - `constraint` — a non-negotiable limit.
 - `assumption` — something currently assumed; may be invalidated later.
-- `rule` — an operational rule not severe enough to be a policy.
+- `rule` — a **standing owner directive only** (`--actor owner` enforced by the engine; heads every startup digest and `directives`). Never use for operational tasks (`open-order`), temporary stops (`set-hold`), one-off consents (`create-approval`), or agent-invented rules (`write-decision`).
 - `status` — a time-bound status claim ("frontend notifications tranche is green as of run-354").
 
 ## Inputs
@@ -23,7 +23,9 @@ For gotchas, invariants, facts, risks, observations, assumptions, constraints, r
 - `--status` — `active` (default), `superseded`, `invalidated`, `uncertain`, `archived`.
 - `--valid-from`, `--valid-until` — epoch seconds.
 - `--evidence-chunk <object_id>` — pointer to a `chunks.object_id`.
-- `--relates-to <object_id> [--relation about]` — typed edges.
+- `--relates-to <object_id> [--relation about]` — typed edges (authority-checked: non-owner claims cannot `supersedes` or `invalidates` owner policies/rules).
+- `--actor` — `owner` (required for `--type rule`), `megaorchestrator`, or `agent` (default for non-rule claims).
+- `--source-session`, `--source-ref`, `--verbatim`, `--scope`, `--permanence-reason`, `--delivered-by`, `--origin-db`, `--origin-id`, `--verify-origin` — provenance metadata stored in `record_provenance`.
 
 ## Effect
 
@@ -38,5 +40,5 @@ Entity: <canonical_name or blank>
 ## When to emit
 
 - Immediately after you catch a runtime trap. Do not defer to end-of-session; the claim should exist before the bug log rots.
-- When the user states a rule that is not yet a locked policy.
+- When the owner explicitly states a standing rule (`--type rule --actor owner`; prefer `record-order --category standing_rule` so `--permanence-reason` is validated). Never record one-off operational orders as `rule`.
 - When you verify an assumption and want to lift it to `fact` or bury it as `invalidated`.

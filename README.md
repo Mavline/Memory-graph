@@ -4,12 +4,14 @@ Portable repo-local memory kit for Claude, Codex, Gemini (Antigravity),
 macOS/Linux, and Windows.
 
 The kit stores durable project memory in `.agent/memory.db` (SQLite + FTS5 +
-sqlite-vec) and exposes it through the `memgraph/` wrapper. The wrapper supports
-startup context, hybrid recall, document/archive ingestion (`ingest-docs`),
-index verification (`verify-doc-index`), and typed
-write helpers for decisions, claims, workflow tasks, runs, policies, review
-gates, entities, and relations. `prune` keeps search current: old process records
-leave the index but stay in the database.
+sqlite-vec) and exposes it through the `memgraph/` wrapper. The wrapper enforces
+strict separation across six memory categories — standing owner rules
+(`policies`/`claim:rule`), operational orders (`tasks`), offline temporary holds
+(`holds`), transactional one-off approvals (`approvals`), agent decisions
+(`decisions`), and knowledge/workflow history — alongside startup context,
+paginated `directives`, hybrid recall, document/archive ingestion
+(`ingest-docs`), index verification (`verify-doc-index`), explicit idempotent
+migration (`migrate`), and `prune`.
 
 ## Contents
 

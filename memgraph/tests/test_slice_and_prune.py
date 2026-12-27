@@ -740,7 +740,17 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         old, new = self._claim("rule", "Старое правило", 5), self._claim("rule", "Новое правило", 1)
         edge = ("--source", str(new), "--relation", "supersedes", "--target", str(old))
         self._run_cli("write-relation", *edge)
-        self.assertEqual(self._run_cli("retract-relation", *edge)["retracted"], 1)
+        # Agent retraction of a supersedes edge on an owner rule must be rejected.
+        err, code = self._run_cli_expect_exit("retract-relation", *edge)
+        self.assertEqual(code, 3)
+        self.assertIn("authority violation", err["error"])
+        # Owner-authorized retraction with reason succeeds and restores the rule.
+        self.assertEqual(
+            self._run_cli(
+                "retract-relation", *edge, "--actor", "owner", "--reason", "mistaken supersede edge"
+            )["retracted"],
+            1,
+        )
         self.assertIn("Старое правило", MEMGRAPH.render_startup_slice(self.db))
 
         self._run_cli("write-relation", *edge)

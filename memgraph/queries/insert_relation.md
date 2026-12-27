@@ -20,6 +20,8 @@ The unique key is `(source_object_id, relation, target_object_id)`. Re-inserts a
 
 Self-edges are allowed only for `relates_to` and `mentions` (enforced by CHECK). For everything else, `source != target`.
 
+**Authority protection**: `write-relation` (and embedded `--relation` in `write-decision` / `write-claim`) rejects `supersedes` and `invalidates` edges whose target is an owner-authority record (`policy`, `claim(rule)`, or `record_provenance.actor='owner'`) unless the source is itself an owner `policy` or `claim(rule)`. Likewise, `retract-relation` on a `supersedes`/`invalidates` edge targeting an owner directive requires `--actor owner --reason "..."`. To reclassify a misclassified operational task out of `policies`/`claim(rule)`, use `reclassify-record`.
+
 ## Common patterns
 
 - Supersede a policy:

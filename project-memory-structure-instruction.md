@@ -343,12 +343,28 @@ an owner order.
 
 ## Authority and startup
 
-Only the owner changes goals, limits, acceptance criteria or approval rules.
-Choose implementation methods within the task. Questions and criticism grant
-no permission to change rules. Change instructions, specifications, preferences,
-roles, agent settings and hooks only on an explicit request for the named change.
-This also applies to shell commands, scripts and Git. Machine-wide instructions
-with explicit priority take precedence.
+Only the owner changes goals, limits, acceptance criteria, schedules, sending
+conditions, participant authority, session composition, or approval rules.
+Choose implementation methods and resolve technical obstacles within the task
+without lowering owner criteria or substituting the goal. Reversibility never
+expands authority; admissibility of any decision is determined by its actual
+consequences. Never alter the meaning or outcome of an owner order directly or
+indirectly via agent decisions, code, settings, memory, reference docs
+(including `docs/knowledge/`), delegated tasks, execution ordering, extra
+filters, thresholds, delays, or inaction.
+
+Questions, audits, evaluations, and criticism authorize verification and a
+direct answer only; self-initiated edits or fixes are forbidden until explicitly
+ordered. On an owner complaint about an active action, pause the affected work
+while unrelated authorized tasks continue unless ordered otherwise. Finish-the-loop,
+commit, and push rules apply only to authorized work. Change instructions
+(`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`), specifications (`docs/spec.md`),
+`docs/knowledge/session-messaging.md`, preferences, role files (`.claude/agents/`,
+`.codex/agents/`), agent settings, `.mcp.json`, and hooks only on an explicit
+request for the named change, including through shell commands, scripts, or Git;
+on any authorized edit, verify that no prior owner requirement, prohibition,
+threshold, permission, or open order is dropped or narrowed. Machine-wide
+instructions with explicit priority take precedence.
 
 On startup, resume, reset and after compaction:
 
@@ -357,10 +373,14 @@ On startup, resume, reset and after compaction:
 2. If `.agent/memory.db` is absent, the memory skill is idle. With a database,
    obtain the current digest from the startup hook or run `memgraph/memgraph session-context`
    (Windows: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File
-   memgraph/memgraph.ps1 session-context`). It is a digest of up to 6,000
-   characters. Even if a hook supplied the digest, read
-   `memgraph/memgraph directives --page 1` and all following pages in order to
-   `end of directives`. Check page numbers and restart at page one if the snapshot changes.
+   memgraph/memgraph.ps1 session-context`). It is a strictly read-only digest of
+   up to 6,000 characters. Check **ACTIVE HOLDS** (`holds`), open operational
+   orders (`tasks`), and active one-off approvals (`approvals`) first. Even if a
+   hook supplied the digest, read `memgraph/memgraph directives --page 1` and all
+   following pages in order to `end of directives`. Check page numbers and restart
+   at page one if the snapshot changes. After any Git rollback or restore of
+   `.agent/memory.db`, re-verify active holds, open orders, and approvals before
+   continuing work.
 3. `memgraph recall "<topic>"` on the task at hand, and again before each new
    phase of work, not before every step; run `memgraph show <id>` before relying
    on a record marked `summary_only` or `truncated`.
@@ -403,14 +423,26 @@ control docs, role files, or the task spec, which is only the initial frozen pla
 
 **Write during the work**, at the moment the fact appears, with concrete evidence
 (file path, command and exit code, log line, source reference). The test for every
-record: which future session breaks without it? Record:
+record: which future session breaks without it? Separate records strictly by
+category and lifetime:
 
-- an owner order or decision: verbatim, dated, at once (`write-policy` or
-  `write-claim --type rule` for a standing one). Preserve the original source.
-  Close one-off tasks on completion or cancellation and use `--valid-until` only
-  for a real deadline. Keep agent decisions separate from the owner's words.
-- a non-trivial decision or pivot (`write-decision`), and when it replaces an
-  earlier one, `--relation supersedes --relates-to <old id>` in the same command;
+- **standing owner rules** (`policies` or `claim --type rule --actor owner`, via
+  `record-order --category standing_rule` or `write-policy`): verbatim, dated,
+  with permanence reason and source. Never use for one-off operational tasks;
+- **operational orders** (`tasks`, via `open-order` / `order-status` /
+  `close-order`): tactical owner instructions recorded for execution, linked M:N
+  to `workflow_tasks` when needed, closed only on confirmed completion or
+  cancellation (closing a `WF` does not auto-close unfinished orders); closed
+  orders leave active search and remain auditable via `show` and `recall --archived`;
+- **temporary holds and stops** (`holds`, via `set-hold` / `check-hold` /
+  `lift-hold`): offline SQL, surfaced first in `session-context`, fail-closed in
+  scripts, lifted only by owner authorization;
+- **one-off approvals** (`approvals`, via `create-approval` / `reserve-approval` /
+  `resolve-approval`): question, verbatim answer, parameters; reserved atomically
+  before execution so concurrent sessions cannot reuse a single consent;
+- **agent decisions** (`write-decision --actor agent|megaorchestrator`): kept
+  strictly separate from owner words, never acquiring owner authority and never
+  allowed to supersede, invalidate, or restore owner directives;
 - a verified finding that changes what is done next, a trap (`--type gotcha|risk`),
   a source conflict, a blocker with its exact unblocking condition;
 - run open/resume/close, every `wf-status` transition, and a handoff with the next
@@ -418,11 +450,13 @@ record: which future session breaks without it? Record:
 
 Memory keeps outcomes, not the process: do not record reads, tool calls, commands
 that merely passed, Git and browser actions, the memory writes themselves, or a
-re-check that changed nothing. An ordinary task from the owner is not a policy;
-write one only for an explicitly standing rule. A turn that produced a finding, a
-verdict or a pivot and recorded nothing is incomplete; saving all writes for the
-end is a violation. `recall` is semantic plus keyword: query by meaning, and never
-treat a keyword miss as proof that nothing was recorded.
+re-check that changed nothing. An ordinary operational order from the owner is
+not a standing policy; write a policy only for an explicitly permanent rule. A
+turn that produced a finding, a verdict or a pivot and recorded nothing is
+incomplete; saving all writes for the end is a violation. `recall` is semantic
+plus keyword: query by meaning, and never treat a keyword miss as proof that
+nothing was recorded. Memory records never depend on temporary files in
+`/private/tmp`.
 
 **Keep it current.** When the startup slice prints `Maintenance:`, and at least
 monthly: `memgraph prune --list FILE` (a new file outside the repository); read
@@ -659,12 +693,16 @@ failure cases; требуемые тесты и проверки; evidence, ко
 - если эмбеддинги или запись падают — остановиться перед нетривиальной работой,
   если пользователь явно не принял write-ограниченную сессию.
 
-Категории записи: `decision` (принятое архитектурное, продуктовое, провайдерское,
-схемное или процессное решение); `claim` (статус, требование, ограничение,
-риск, наблюдение, gotcha); `workflow_task` (жизненный цикл задачи); `run`
-(сгруппированный жизненный цикл исполнения); `review_gate` (вердикт и findings
-ревьюера); `orchestration_event` (assignment, checkpoint, blocker, completion,
-handoff).
+Категории записи (6 строго разделённых категорий):
+
+- **стратегические распоряжения владельца** (`policies`, `claim --type rule --actor owner`) — действуют на весь срок проекта до отмены новыми словами владельца, всегда попадают в `directives`;
+- **задачи оперативного управления** (`tasks` + `task_meta` через `open-order`, `order-status`, `close-order`) — дословные поручения «на исполнение», не раздувают `directives`, допускают частичное выполнение (с подсчётом готовых/устаревших пунктов и связью M:N с `workflow_tasks`), после подтверждённого закрытия уходят из активного поиска, но остаются доступны в `show` и `recall --archived`;
+- **временные ограничения и остановки** (`holds` через `set-hold`, `check-hold`, `lift-hold`) — работают полностью локально без интернета и OpenAI API, выводятся **первым блоком** `session-context`, проверяются скриптами с безопасным отказом (`exit 10`), снимаются только распоряжением владельца;
+- **разовые разрешения** (`approvals` через `create-approval`, `reserve-approval`, `resolve-approval`) — вопрос, дословный ответ, параметры и лимит; атомарное резервирование через `BEGIN IMMEDIATE` исключает повторное использование двумя окнами, статус `unknown` запрещает повтор до проверки;
+- **решения агента** (`decisions` через `write-decision --actor agent|megaorchestrator`) — хранятся отдельно от слов владельца, движок запрещает им отменять, заменять или восстанавливать распоряжения владельца;
+- **знания и процессная история** (`claims`, `entities`, `events`, `workflow_tasks`, `runs`, `review_gates`, `orchestration_events`, `chunks`) — верифицированные факты, риски, gotchas, ход этапов и вердикты ревью.
+
+Для обновления существующей базы (схемы `v1` или `v2`, включая проектные таблицы вроде `candidate_records`) выполняется явная идемпотентная миграция `memgraph/memgraph migrate` (с предварительным `--dry-run` и при необходимости `--backup` вне репозитория); `session-context` остаётся строго read-only и базу не изменяет.
 
 ### Индексация документов (`ingest-docs`) и их жизненный цикл
 
@@ -872,8 +910,8 @@ evidence-файлы под `.agent/tasks/**`; папки сырого вывод
    `./memgraph/` — см. «Memgraph: установка и использование»); не копировать
    движок по файлам вручную.
 5. Создать `.agent/memory.db` вызовом bootstrap скилла; он применяет
-   каноническую схему (24 таблицы + FTS5 + sqlite-vec@512) и не трогает никакие
-   файлы проекта:
+   каноническую схему (24 базовые + 5 таблиц управления + FTS5 + sqlite-vec@512)
+   и не трогает никакие файлы проекта:
    - macOS/Linux: `memgraph/venv/bin/python memgraph/scripts/bootstrap.py --target <repo>`
    - Windows: `memgraph\venv\Scripts\python.exe memgraph\scripts\bootstrap.py --target <repo>`
 6. Добавить `OPENAI_API_KEY` в локальный `.env`; задокументировать в

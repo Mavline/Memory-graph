@@ -1,12 +1,13 @@
--- memgraph-memory: SQLite schema v1
--- Source of truth: PRD-memory-migration v2 §7.
+-- memgraph-memory: SQLite schema v3 (core v1 + governance v1)
+-- Source of truth: PRD-memory-migration v2 §7 + WF-17 governance layer.
 -- Tables: meta, migration_log, objects, sources, chunks,
 --   policies, tranches, runs, workflow_tasks, workflow_dependencies,
 --   orchestration_events, review_gates,
 --   entities, claims, decisions, tasks, events, relations,
 --   generated_views, index_docs,
 --   memory_fts (FTS5), memory_vec (vec0),
---   embedding_meta, extraction_cache.
+--   embedding_meta, extraction_cache,
+--   record_provenance, task_meta, task_workflow_links, holds, approvals.
 -- Apply via: sqlite3 .agent/memory.db.tmp < schema.sql
 -- (sqlite-vec must be loaded BEFORE running schema.sql for memory_vec to work)
 
@@ -30,7 +31,8 @@ CREATE TABLE meta (
 );
 
 INSERT INTO meta(key, value) VALUES
-  ('schema_version', '1'),
+  ('schema_version', '3'),
+  ('governance_schema_version', '1'),
   ('storage', 'sqlite-memory-graph'),
   ('raw_layer', 'enabled'),
   ('operational_layer', 'enabled'),
@@ -618,3 +620,116 @@ CREATE TABLE extraction_cache (
   created_at INTEGER NOT NULL,
   PRIMARY KEY (content_hash, model)
 );
+
+-- ===========================================================================
+-- 7.25 Governance layer (WF-17): provenance, operational orders, holds, approvals
+-- Additive tables: safe to create on existing v1/v2 DBs without altering core tables.
+-- ===========================================================================
+CREATE TABLE IF NOT EXISTS record_provenance (
+  object_id INTEGER PRIMARY KEY REFERENCES objects(id) ON DELETE CASCADE,
+  actor TEXT NOT NULL CHECK (actor IN ('owner', 'megaorchestrator', 'agent', 'system', 'legacy')),
+  source_session TEXT NOT NULL DEFAULT '',
+  source_ref TEXT NOT NULL DEFAULT '',
+  verbatim_text TEXT NOT NULL DEFAULT '',
+  scope TEXT NOT NULL DEFAULT '',
+  permanence_reason TEXT NOT NULL DEFAULT '',
+  delivered_by TEXT NOT NULL DEFAULT '',
+  origin_db TEXT NOT NULL DEFAULT '',
+  origin_id INTEGER,
+  verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
+    verification_level IN ('verified', 'declared', 'legacy')
+  ),
+  verified_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_provenance_actor ON record_provenance(actor, verification_level);
+CREATE INDEX IF NOT EXISTS idx_provenance_origin ON record_provenance(origin_db, origin_id)
+  WHERE origin_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS task_meta (
+  task_object_id INTEGER PRIMARY KEY REFERENCES objects(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL DEFAULT 'operational_order' CHECK (
+    kind IN ('operational_order', 'follow_up', 'maintenance', 'other')
+  ),
+  executor TEXT NOT NULL DEFAULT '',
+  scope TEXT NOT NULL DEFAULT '',
+  expected_outcome TEXT NOT NULL DEFAULT '',
+  outcome_summary TEXT NOT NULL DEFAULT '',
+  items_total INTEGER,
+  items_done INTEGER NOT NULL DEFAULT 0,
+  items_obsolete INTEGER NOT NULL DEFAULT 0,
+  closed_reason TEXT NOT NULL DEFAULT '',
+  closed_by TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_task_meta_kind ON task_meta(kind);
+
+CREATE TABLE IF NOT EXISTS task_workflow_links (
+  task_object_id INTEGER NOT NULL REFERENCES objects(id) ON DELETE CASCADE,
+  workflow_task_id INTEGER NOT NULL REFERENCES workflow_tasks(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (task_object_id, workflow_task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_twl_wf ON task_workflow_links(workflow_task_id);
+
+CREATE TABLE IF NOT EXISTS holds (
+  id INTEGER PRIMARY KEY,
+  source_object_id INTEGER REFERENCES objects(id) ON DELETE SET NULL,
+  project TEXT NOT NULL DEFAULT '',
+  operations_json TEXT NOT NULL DEFAULT '["all"]'
+    CHECK (json_valid(operations_json) AND json_type(operations_json) = 'array'),
+  reason TEXT NOT NULL,
+  verbatim_text TEXT NOT NULL,
+  release_condition TEXT NOT NULL DEFAULT 'explicit_owner_release',
+  valid_until INTEGER,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'lifted', 'expired')),
+  actor TEXT NOT NULL DEFAULT 'owner' CHECK (actor IN ('owner', 'megaorchestrator')),
+  source_ref TEXT NOT NULL DEFAULT '',
+  origin_db TEXT NOT NULL DEFAULT '',
+  origin_id INTEGER,
+  verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
+    verification_level IN ('verified', 'declared', 'legacy')
+  ),
+  verified_at INTEGER,
+  started_at INTEGER NOT NULL,
+  lifted_at INTEGER,
+  lifted_reason TEXT NOT NULL DEFAULT '',
+  lifted_verbatim TEXT NOT NULL DEFAULT '',
+  lifted_source_ref TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_holds_status ON holds(status, valid_until);
+
+CREATE TABLE IF NOT EXISTS approvals (
+  id INTEGER PRIMARY KEY,
+  source_object_id INTEGER REFERENCES objects(id) ON DELETE SET NULL,
+  project TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL,
+  params_json TEXT NOT NULL DEFAULT '{}'
+    CHECK (json_valid(params_json) AND json_type(params_json) = 'object'),
+  question_text TEXT NOT NULL,
+  owner_answer_verbatim TEXT NOT NULL,
+  source_ref TEXT NOT NULL DEFAULT '',
+  origin_db TEXT NOT NULL DEFAULT '',
+  origin_id INTEGER,
+  verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
+    verification_level IN ('verified', 'declared', 'legacy')
+  ),
+  verified_at INTEGER,
+  max_amount REAL,
+  currency TEXT NOT NULL DEFAULT '',
+  valid_until INTEGER,
+  status TEXT NOT NULL DEFAULT 'available' CHECK (
+    status IN ('available', 'reserved', 'consumed', 'unknown', 'cancelled', 'expired')
+  ),
+  reserved_by TEXT NOT NULL DEFAULT '',
+  reserved_at INTEGER,
+  reservation_token TEXT NOT NULL DEFAULT '',
+  resolved_at INTEGER,
+  resolution_note TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, valid_until);

@@ -87,6 +87,34 @@ orchestration_events(object_id, event_type∈<~35 types>, happened_at, run_id?, 
 generated_views(object_id, view_name UNIQUE, title, body, generated_at, source_query)
 ```
 
+## Governance tables (schema v3 / governance v1 — additive via `memgraph migrate`)
+
+```
+record_provenance(object_id PK, actor∈{owner,megaorchestrator,agent,system,legacy},
+                  source_session, source_ref, verbatim_text, scope, permanence_reason,
+                  delivered_by, origin_db, origin_id?, verification_level∈{verified,declared,legacy},
+                  verified_at?, created_at, updated_at)
+
+task_meta(task_object_id PK, kind∈{operational_order,follow_up,maintenance,other},
+          executor, scope, expected_outcome, outcome_summary,
+          items_total?, items_done, items_obsolete, closed_reason, closed_by, updated_at)
+
+task_workflow_links(task_object_id, workflow_task_id, created_at, PK composite)
+
+holds(id PK, source_object_id?, project, operations_json JSON-array, reason, verbatim_text,
+      release_condition, valid_until?, status∈{active,lifted,expired},
+      actor∈{owner,megaorchestrator}, source_ref, origin_db, origin_id?,
+      verification_level, verified_at?, started_at, lifted_at?, lifted_reason,
+      lifted_verbatim, lifted_source_ref, created_at, updated_at)
+
+approvals(id PK, source_object_id?, project, action, params_json JSON-object,
+          question_text, owner_answer_verbatim, source_ref, origin_db, origin_id?,
+          verification_level, verified_at?, max_amount?, currency, valid_until?,
+          status∈{available,reserved,consumed,unknown,cancelled,expired},
+          reserved_by, reserved_at?, reservation_token, resolved_at?, resolution_note,
+          created_at, updated_at)
+```
+
 ## Indexing surface (read surface)
 
 ```
@@ -110,7 +138,8 @@ embedding_meta(object_id PK, embedding_text_hash, model, dimensions, embedded_at
 ## `meta` key/value pairs relevant to the skill
 
 ```
-schema_version           = 1
+schema_version           = 3
+governance_schema_version= 1
 storage                  = sqlite-memory-graph
 embedding_provider       = openai
 embedding_model          = text-embedding-3-small

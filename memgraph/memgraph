@@ -45,11 +45,19 @@ if [ -z "${MEMGRAPH_DB:-}" ]; then
   export MEMGRAPH_DB="$REPO/.agent/memory.db"
 fi
 
-# Auto-load OPENAI_API_KEY from <repo>/.env if not already exported.
+# Auto-load only OPENAI_API_KEY from <repo>/.env if not already exported.
+# Never source the entire .env file: unrelated keys with unquoted shell
+# metacharacters break the wrapper with exit 127.
 if [ -z "${OPENAI_API_KEY:-}" ] && [ -f "$REPO/.env" ]; then
-  set -a
-  # shellcheck disable=SC1090
-  . "$REPO/.env"
-  set +a
+  _key_line="$(grep -E '^[[:space:]]*(export[[:space:]]+)?OPENAI_API_KEY=' "$REPO/.env" | tail -n 1 || true)"
+  if [ -n "$_key_line" ]; then
+    _key_value="${_key_line#*=}"
+    _key_value="${_key_value%$'\r'}"
+    _key_value="${_key_value#\"}"
+    _key_value="${_key_value%\"}"
+    _key_value="${_key_value#\'}"
+    _key_value="${_key_value%\'}"
+    export OPENAI_API_KEY="$_key_value"
+  fi
 fi
 exec "$VENV_PY" "$HERE/scripts/memgraph.py" "$@"

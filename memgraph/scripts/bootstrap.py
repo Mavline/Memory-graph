@@ -94,7 +94,7 @@ def bootstrap(target: Path, force: bool) -> int:
 
     os.replace(str(tmp_path), str(db_path))
     print(f"OK: created {db_path}")
-    print(f"  Schema: 24 tables, FTS5 + sqlite-vec ready.")
+    print("  Schema: core + governance tables (schema v3 / governance v1), FTS5 + sqlite-vec ready.")
     print("  Next:  set OPENAI_API_KEY, then use the memgraph wrapper for recall/write commands.")
     return 0
 

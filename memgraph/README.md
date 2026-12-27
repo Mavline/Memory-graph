@@ -45,10 +45,12 @@ install/
 
 ## Quick entry points
 
-- To stand up an empty memory in a new project: `venv/bin/python scripts/bootstrap.py --target <repo>` (creates only the empty store; no documents required, nothing indexed, no test records).
-- On session start run `memgraph/memgraph session-context` (macOS/Linux) or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context` (Windows). Claude can automate this with `.claude/settings.json`; Codex should carry the same rule in `AGENTS.md` or an equivalent local hook.
+- To stand up an empty memory in a new project: `venv/bin/python scripts/bootstrap.py --target <repo>` (creates only the empty store with core + governance schema; no documents required, nothing indexed, no test records).
+- To upgrade an existing v1/v2 project DB without touching existing tables or data: `memgraph/memgraph migrate --dry-run`, then `memgraph/memgraph migrate` (explicit and idempotent; read-only commands never auto-migrate).
+- On session start run `memgraph/memgraph session-context` (macOS/Linux) or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context` (Windows) — shows active `holds` first, then directives, open operational orders, approvals, decisions, and unfinished work — followed by `directives --page 1` through `end of directives`.
+- To record owner input by category: `record-order`, `write-policy` (standing owner rule only), `open-order` / `order-status` / `close-order` (operational orders), `set-hold` / `check-hold` / `lift-hold` (offline temporary stops), `create-approval` / `reserve-approval` / `resolve-approval` (transactional one-off consents), `verify-origin`, `reclassify-record`.
 - Before any non-trivial task: `memgraph/memgraph recall "<query>"`.
-- To write durable knowledge (real events only): `memgraph/memgraph write-decision | write-claim | write-entity | write-relation`.
+- To write durable agent knowledge (real events only): `memgraph/memgraph write-decision | write-claim | write-entity | write-relation` (engine blocks non-owner records from superseding/invalidating owner directives).
 - After committing a created/updated/moved/deleted managed document: `memgraph/memgraph ingest-docs`, then `memgraph/memgraph verify-doc-index`, then commit the updated `.agent/memory.db` (document index lifecycle; requires Git and a clean managed corpus).
 - To adopt an existing repo that already has documents: one-time backfill — full `ingest-docs`, `verify-doc-index` (N of N), a semantic-recall spot check, and a rerun of `ingest-docs` to prove idempotency.
 - To keep search current and the file small: `memgraph/memgraph prune --list FILE`, read every line, `prune --apply FILE`, `prune --pairs`; old records stay readable through `show` and `recall --archived`, and `prune --restore <id>` returns one to search.

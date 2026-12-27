@@ -37,6 +37,7 @@ Advances `workflow_tasks.status` and emits a corresponding `orchestration_event`
 3. In the `index_docs` texts (`summary`, `tags`, an imported `body`) of every task, run and tranche that still name another status, replace that word with the `status` of the row. Notes added to the texts stay; nothing is embedded again. `close-run` and `close-tranche` do the same.
 4. Insert the orchestration_event and materialize it into `index_docs + memory_vec + embedding_meta` so later recalls surface the transition.
 5. `COMMIT`.
+6. When transitioning to a terminal status (`done*`, `accepted`, `closed`, `cancelled`, `published`), check `task_workflow_links` for linked operational orders (`tasks`) still in `open`/`in_progress`/`blocked`. **Never auto-close them**: include them in `open_linked_orders` in the JSON response so the orchestrator explicitly updates partial progress (`order-status`) or confirms completion/cancellation (`close-order`).
 
 ## When to emit
 

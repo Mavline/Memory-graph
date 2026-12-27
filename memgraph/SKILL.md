@@ -21,6 +21,7 @@ Repo-local long-term memory lives in `<repo>/.agent/memory.db`. It unifies the l
 
 - `objects` — polymorphic primary key (every policy, decision, claim, run, workflow_task, orchestration_event, review_gate, event, task, chunk, view, entity, generated_view has one `object_id`).
 - Structured tables: `policies`, `runs`, `tranches`, `workflow_tasks`, `workflow_dependencies`, `tasks`, `entities`, `claims`, `decisions`, `events`, `relations`, `review_gates`, `orchestration_events`, `generated_views`, `chunks`, `sources`.
+- Governance tables (additive, schema v3 / governance v1, applied to existing DBs via `memgraph migrate`): `record_provenance` (actor, source, verbatim, origin verification), `task_meta` + `task_workflow_links` (operational orders with partial counts and M:N links to `workflow_tasks`), `holds` (local offline temporary stops/restrictions), `approvals` (transactional one-off consents with atomic reservation).
 - `index_docs` — canonical projection used for both FTS and embeddings (`title`, `summary`, `body`, `tags`, `aliases`, `embedding_text`, `embedding_text_hash`).
 - `memory_fts` — FTS5 keyword index over `index_docs`.
 - `memory_vec` — sqlite-vec `FLOAT[512]` index; `rowid = object_id`.
@@ -77,9 +78,15 @@ internal helpers invoked by the wrapper.
 ## Bootstrap a new project
 
 For a project that has no `.agent/memory.db` yet, create one from the canonical
-schema (24 tables + FTS5 + sqlite-vec@512) before any read/write:
+schema (24 core + 5 governance tables + FTS5 + sqlite-vec@512) before any read/write:
 
     <skill>/venv/bin/python <skill>/scripts/bootstrap.py --target <repo>
+
+For an existing project DB created under schema v1 or v2, run an explicit,
+idempotent additive migration (never run automatically during read-only opens):
+
+    memgraph/memgraph migrate --dry-run
+    memgraph/memgraph migrate [--backup /path/outside/repo/memory.bak.db]
 
 Run once per project (`--force` overwrites, backing up the old DB first).
 `bootstrap.py` only creates the store — it does NOT set up the venv, the `.env`
@@ -106,7 +113,7 @@ The wrapper resolves defaults automatically and invokes from Claude, Codex, or a
 - `SQLITE_VEC_PATH` defaults to the vendored `memgraph/vendor/vec0.<dylib|so|dll>`.
 - `OPENAI_API_KEY` is auto-loaded from `<repo>/.env` if not already exported.
 
-Only `OPENAI_API_KEY` is strictly required, and only for `recall` and embedding-bearing writes. Pure-SQL commands (`session-context`, `next-wf`, `next-run`, `policy`, `entity`, `timeline`) run without it. Any of the defaults above can be overridden by exporting the corresponding env var before invoking the wrapper.
+Only `OPENAI_API_KEY` is strictly required, and only for `recall` and embedding-bearing writes. Pure-SQL commands (`session-context`, `directives`, `show`, `next-wf`, `next-run`, `policy`, `entity`, `timeline`, `migrate`, `order-status`, `close-order`, `set-hold`, `check-hold`, `list-holds`, `lift-hold`, `create-approval`, `reserve-approval`, `resolve-approval`, `list-approvals`, `verify-origin`, `recall --archived`) run offline without it. The wrapper reads only `OPENAI_API_KEY` from `<repo>/.env` (never sourcing the full `.env`). Any of the defaults above can be overridden by exporting the corresponding env var before invoking the wrapper.
 
 ## When to READ (triggers)
 
@@ -154,7 +161,7 @@ and update the DB through the appropriate `memgraph` write helper
 `write-claim`, etc.). Do not silently merge and do not fall back on
 markdown as authoritative.
 
-1. **Session start.** If `.agent/memory.db` is absent, the memory skill is idle. Otherwise startup integration runs `memgraph/memgraph session-context` automatically on macOS/Linux or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context` on Windows, then reads `directives --page 1` and every next page through `end of directives`. These are read-only pure SQL: the digest has standing rules and owner orders, recent and proposed decisions, risks of the last 14 days, unfinished work, the next steps from its latest events, next WF number, and a maintenance line when a prune is due. `--format json` is the complete dump for scripts; `--only <block>,<block>` prints single blocks of it, e.g. all unfinished work: `--only active_tranches,top_open_wf,open_runs`. After automatic or manual context compression, reread the complete project `AGENTS.md` through its end marker and repeat this startup read. If startup integration is not installed, run it manually once per new session.
+1. **Session start.** If `.agent/memory.db` is absent, the memory skill is idle. Otherwise startup integration runs `memgraph/memgraph session-context` automatically on macOS/Linux or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context` on Windows, then reads `directives --page 1` and every next page through `end of directives`. These are strictly read-only pure SQL (never auto-migrating the DB): the digest leads with **ACTIVE HOLDS — STOP / RESTRICTIONS** (if any), followed by standing rules and owner orders, open operational orders (`tasks`), active one-off approvals (`approvals`), recent and proposed agent decisions, risks of the last 14 days, unfinished work, the next steps from its latest events, next WF number, and a maintenance line when a prune is due. `--format json` is the complete dump for scripts; `--only <block>,<block>` prints single blocks of it, e.g. `--only active_holds,open_orders,active_approvals,top_open_wf,open_runs`. After automatic or manual context compression, reread the complete project `AGENTS.md` through its end marker and repeat this startup read. If startup integration is not installed, run it manually once per new session.
 2. **Before any non-trivial task.** Run `memgraph/memgraph recall "<query>"` to hybrid-search (FTS5 + vector RRF). Triggers: "implement X", "fix Y", "refactor Z", "investigate bug", "why does … behave …", "is there a policy about …". One OpenAI embedding call (~$0.000003). Skip only for pure typo fixes, formatting-only diffs, or questions that can be answered from the current packet alone.
 3. **On unclear code behavior.** Run `memgraph/memgraph recall "<symptom phrase>" --type claim,event,decision`. Surfaces prior `claim(gotcha|risk|observation)` entries.
 4. **Before opening a new WF.** Run `memgraph/memgraph next-wf` to get the next valid `sequence_no` and the expected `wf_id` string. Pure SQL.
@@ -167,37 +174,58 @@ The `recall` command returns up to 20 RRF-fused hits by default. Pass `--k <n>`
 to choose a different final cap (bounded by sqlite-vec). A single call always
 writes an access log line to stderr for budget visibility.
 
+## Six Memory Categories (strict separation)
+
+Never dump operational instructions, temporary pauses, one-off approvals, or agent choices into `policies` or `claim --type rule`:
+
+| Category | Storage | Commands | Lifecycle |
+|---|---|---|---|
+| Standing owner rule | `policies`, `claim(rule)` | `record-order --category standing_rule`, `write-policy`, `write-claim --type rule --actor owner` | In `directives` until replaced by newer owner words |
+| Operational order | `tasks` + `task_meta` | `open-order`, `order-status`, `close-order` (or `record-order --category operational_order`) | Active until confirmed done/cancelled; leaves active search on `close-order`, stays in `show` and `recall --archived` |
+| Temporary hold / stop | `holds` | `set-hold`, `check-hold`, `list-holds`, `lift-hold` (offline SQL, no API key) | Surfaced FIRST in `session-context`; `check-hold` exits `10` when blocked (fail-closed) |
+| One-off approval | `approvals` | `create-approval`, `reserve-approval`, `resolve-approval`, `list-approvals` (offline SQL) | Atomic `BEGIN IMMEDIATE` reservation prevents double-use; `unknown` blocks retries |
+| Agent decision | `decisions` | `write-decision --actor agent\|megaorchestrator` | Separate from owner rules; engine blocks agent records from superseding/invalidating owner directives |
+| Knowledge & history | `claims`, `events`, `entities`, `workflow_tasks`, `runs`, `chunks` | `write-claim`, `open-wf`, `wf-status`, `write-review`, `ingest-docs` | Standard recall & prune lifecycle |
+
 ## When to WRITE (triggers)
 
-Every write goes through `memgraph` which handles the transactional insert into `objects + <structured table> + index_docs + memory_vec + embedding_meta`.
+Every write goes through `memgraph` which handles transactional inserts, provenance (`record_provenance`), and authority checks.
 
-1. **Architectural decision.** After deciding a non-trivial design point (library choice, schema shape, auth/DB policy amendment, review gate policy change, provider switch, API contract).
-   - `memgraph write-decision --title "…" --summary "…" --decision "…" --rationale "…" --consequences "…" [--valid-from EPOCH] [--evidence-chunk OBJ_ID] [--relates-to OBJ_ID …]`
-   - One embedding call for the composed `embedding_text`.
-2. **Non-trivial bug / gotcha / invariant.** After catching a runtime trap that future sessions must know about (race, silent fallback, TCP keepalive quirk, pre-commit hook, env-var precedence).
+1. **Owner input — choose the right category (`record-order` or dedicated command).**
+   - **Standing rule** (applies permanently): `memgraph record-order --category standing_rule --name "…" --scope orchestration --verbatim "…" --permanence-reason "…"` (or `write-policy` / `write-claim --type rule --actor owner`). Requires explicit owner direction; never invoke on an agent or tranche decision alone.
+   - **Operational order** (tactical task like "check email", "send 7 applications", "close window"): `memgraph open-order --title "…" --verbatim "…" [--items-total N] [--wf WF-N] [--no-embed]`. Update partial counts with `order-status --id ID --items-done D --items-obsolete O --outcome "…"`. Close only after verified completion/cancellation with `close-order --id ID --status done|cancelled --outcome "…"` (refuses `done` while items remain open unless `--force-partial`).
+   - **Temporary hold / stop** ("stop project until decision"): `memgraph set-hold --reason "…" --verbatim "…" --operations all|search,prepare,send,spend [--release-condition "…"] [--valid-until EPOCH]`. Scripts and cron jobs call `memgraph check-hold --operation <op>` (pure local SQL, works offline, exits `10` when blocked, non-zero on DB error). Lift only with `lift-hold --id N --actor owner --reason "…" --verbatim "…"`.
+   - **One-off approval** (spend, irreversible action, opening a window): `memgraph create-approval --action "…" --question "…" --answer "…" [--max-amount N --currency USD]`. Before executing, atomically claim via `reserve-approval --id N --by <session>` (fails if already reserved or blocked by a hold); afterward finalize via `resolve-approval --id N --token <tok> --status consumed|unknown|cancelled --note "…"`.
+   - **Cross-DB origin verification**: when forwarding owner words from the megaorchestrator DB, pass `--origin-db <path> --origin-id <N> --verify-origin` (or run `memgraph verify-origin --id <oid|hold:N|approval:N>`) to prove the verbatim text matches an owner record in the origin DB.
+   - **Controlled reclassification**: to move an old misclassified operational order out of `policies`/`claim(rule)` into `tasks`, use `memgraph reclassify-record --id <oid> --to operational_order --reason "…" [--owner-ref "…"] [--close-status done|cancelled] [--dry-run]` (refuses locked policies and standing prohibitions without `--owner-ref`).
+2. **Agent architectural/technical decision.** After deciding a non-trivial design point (library choice, schema shape, provider switch, API contract).
+   - `memgraph write-decision --title "…" --summary "…" --decision "…" --rationale "…" --consequences "…" [--actor agent|megaorchestrator] [--order-id TASK_OID] [--durable] [--valid-from EPOCH] [--evidence-chunk OBJ_ID] [--relates-to OBJ_ID …]`
+   - Engine enforces authority protection: a `decision` can NEVER `supersedes` or `invalidates` a `policy`, `claim(rule)`, or `actor='owner'` record (exit code 3).
+3. **Non-trivial bug / gotcha / invariant.** After catching a runtime trap that future sessions must know about (race, silent fallback, TCP keepalive quirk, pre-commit hook, env-var precedence).
    - `memgraph write-claim --type gotcha --statement "…" [--entity <canonical>] [--confidence 0.0..1.0] [--evidence-chunk OBJ_ID]`
-   - A one-off order or a fact with a known end takes `--valid-until EPOCH`; it leaves recall and the digest by itself. Use `--type rule` only for standing rules: they head every startup digest.
+   - A fact/status with a known end takes `--valid-until EPOCH`; it leaves recall and the digest by itself. Use `--type rule` strictly for standing owner rules (`--actor owner`); NEVER for transient or operational tasks.
    - Supported `--type`: `fact`, `requirement`, `constraint`, `assumption`, `rule`, `observation`, `gotcha`, `risk`, `status`.
-3. **Entity discovery / alias.** New service, module, external system, or a newly learned alias for an existing one.
+4. **Entity discovery / alias.** New service, module, external system, or a newly learned alias for an existing one.
    - `memgraph write-entity --type module --name backend.api.operations --display "Operations API" --aliases '["ops-api","operations"]' --summary "…"`
    - `memgraph alias-entity --canonical <name> --add '["alt-name"]'` for a pure alias update (no new embedding if `embedding_text` unchanged; helper decides).
-4. **New WF.** Before a task actually starts work.
+5. **New WF.** Before a task actually starts work.
    - `memgraph open-wf --title "…" --agent <role> --run <run_id_or_seq> --packet <path> --owned-files '["a","b"]' --forbidden '["c"]' --acceptance "…" --validation "…"`
    - Also emits a `task_assignment` orchestration_event.
-5. **WF status transition.** On kickoff, in_progress, awaiting_review, findings, remediation, done, accepted, closed.
+6. **WF status transition.** On kickoff, in_progress, awaiting_review, findings, remediation, done, accepted, closed.
    - `memgraph wf-status --wf WF-1343 --status done --sha <commit_sha> [--note "…"]`
    - Also emits a corresponding `task_*` orchestration_event.
+   - When closing a WF, `wf-status` checks `task_workflow_links` and lists any still-open operational orders in `open_linked_orders` instead of auto-closing them.
    - The row is the only source of the status of a task, run or tranche: `recall` and `show` name it even where the stored index text is older or lacks it, and `wf-status`, `close-run` and `close-tranche` bring all stored texts up to it.
-6. **Run lifecycle.** Run opened, closeout, accepted, stopped.
+7. **Run lifecycle.** Run opened, closeout, accepted, stopped.
    - `memgraph open-run --title "…" --tranche <name>`
    - `memgraph close-run --run <run_id> --status closed_accepted --sha <commit_sha>`
-7. **Review gate.** When a Claude-reviewer or Codex review pass finishes.
+8. **Review gate.** When a Claude-reviewer or Codex review pass finishes.
    - `memgraph write-review --wf WF-1343 --type claude_reviewer --verdict pass --findings 0 --summary "…"`
-8. **Policy write.** Only when the repo is actually adopting a new/amended rule. Requires explicit user direction or an accepted tranche decision.
-   - `memgraph write-policy --name "…" --scope orchestration --status active --effective-from EPOCH --source-file AGENTS.md --text "…"`
-9. **Relation.** After any write above, optionally attach `--relates-to <source_object_id>` one or more times to record typed edges (`supersedes`, `implements`, `contradicts`, `depends_on`, `evidence_for`, `solves`, `caused_by`, `blocks`, `parent_of`, `about`, `mentions`, `relates_to`, `documents`, `changes`, `invalidates`).
+9. **Policy write.** Only on explicit owner direction (`--actor owner`) when adopting/amending a permanent standing rule. Never on an agent or tranche decision alone.
+   - `memgraph write-policy --name "…" --scope orchestration --status active --effective-from EPOCH --source-file owner:YYYY-MM-DD --text "…" [--permanence-reason "…"] [--retires OLD_OID]`
+10. **Relation.** Attach typed edges via `--relates-to <target_id>` or `write-relation` (`supersedes`, `implements`, `contradicts`, `depends_on`, `evidence_for`, `solves`, `caused_by`, `blocks`, `parent_of`, `about`, `mentions`, `relates_to`, `documents`, `changes`, `invalidates`). Engine blocks non-owner records from `supersedes`/`invalidates` against owner directives and requires `--actor owner --reason "…"` on `retract-relation` for such edges.
 
-`--dry-run` previews without writing in `write-decision`, `write-claim`, `write-entity`, `open-run`, `open-wf`, `open-tranche`, `update-tranche`, `close-tranche`, `refresh-views` and `ingest-docs`; the other writers do not have it (check `<command> --help`).
+`--dry-run` previews without writing in `migrate`, `open-order`, `reclassify-record`, `write-decision`, `write-claim`, `write-entity`, `open-run`, `open-wf`, `open-tranche`, `update-tranche`, `close-tranche`, `refresh-views`, and `ingest-docs`; check `<command> --help`.
 
 ## Document ingestion (`ingest-docs`)
 
@@ -335,7 +363,7 @@ Filters:
 - `--type policy,decision,claim,event,workflow_task,run,review_gate,orchestration_event,entity,view,chunk`
 - `--k <n>` (final result cap; default 20)
 - `--include-invalidated` (historical/audit mode)
-- `--archived` (word search, no API call, over what `prune` took out of the index)
+- `--archived` (word search, no API call, over closed/cancelled operational orders `tasks` and records that `prune` took out of the index)
 
 ## Keeping memory current (`prune`)
 
