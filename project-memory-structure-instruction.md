@@ -41,18 +41,14 @@ markdown/json файлов, никаких параллельных «памят
 держится на трёх взаимоусиливающих механизмах; убери любой — и память тихо
 отмирает:
 
-1. **Подача.** На старте каждой сессии агент должен выполнять
-   repo-local wrapper (`memgraph/memgraph session-context` на macOS/Linux или
-   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context` на Windows) и получать срез
-   памяти в контекст. Для Claude это делается репозиторным SessionStart-хуком в
-   `.claude/settings.json`; для Codex — правилом в проектном `AGENTS.md` и тем
-   же wrapper-command на старте сессии или через локальный hook, если он
-   доступен. Без этой подачи свежий агент (а в
+1. **Подача.** Применяется единое правило подачи ниже: одна автоматическая
+   сводка, а ручной `session-context` — только резерв при её отсутствии. Без
+   этой подачи свежий агент (а в
    ролевом цикле каждая роль стартует с чистого листа) не видит, что память
    существует, и не вспоминает прежние указания — пользователю приходится
-   повторять одно и то же. Startup-интеграция должна быть **репозиторной**, а не
-   только в глобальном конфиге машины: глобальный hook или локальная привычка не
-   переезжают на другую машину вместе с репозиторием.
+   повторять одно и то же. Переносимый резерв подачи должен быть
+   **репозиторным**: глобальная доставка или локальная привычка не переезжают на
+   другую машину вместе с репозиторием.
 2. **Вознаграждение.** `recall` должен находить по смыслу, а не только по
    точному слову. С семантическим поиском запрос «почему узел зависает» находит
    запись, где сказано иначе; с одним лишь FTS точное слово не угадывается,
@@ -66,6 +62,15 @@ markdown/json файлов, никаких параллельных «памят
 выяснилось, что агент памятью не пользуется. Признаки отсутствия одного из них:
 агент пишет только «по крику», переспрашивает уже сказанное, ведёт карту системы
 в голове, а не в памяти.
+
+### Единое правило подачи памяти
+
+На старте, при возобновлении, сбросе и после сжатия нужна одна актуальная
+сводка проекта. Если глобальный хук уже покрывает событие, не дублируй его
+в проекте. При отсутствии полной сводки один раз выполни `session-context`
+через обёртку проекта. Полный порядок чтения файла и всех страниц распоряжений
+задан глобальной инструкцией среды. На машине без неё используй переносимый
+раздел `Project startup` в `memgraph/SKILL.md`.
 
 ## Разделение поверхностей: `CLAUDE.md`, `AGENTS.md`, стратегические документы
 
@@ -308,7 +313,7 @@ verdict, blocker, handoff или итог шага, он пишет это в `.
 ```markdown
 # Agent Operating Instructions
 
-Агент, общающийся с владельцем, — оркестратор и ведущий ревьюер. Он обязан с начала работы привлекать штатных субагентов своей среды без отдельного согласования, распределять между ними задачи по проектам, вести независимые части параллельно, разбирать блокеры и лично проверять результаты перед приёмкой.
+Обязательное делегирование с начала работы, роль оркестратора и ведущего ревьюера, полномочия, смысл поручений и полное стартовое чтение — по глобальной инструкции своей среды (`~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md` или `~/.gemini/GEMINI.md`). Если она недоступна, примени `Project startup` в `memgraph/SKILL.md`.
 
 FIRST RULE: operational state, work progress, evidence, blockers, review
 verdicts, status, handoffs, gotchas, and run memory live only in
@@ -345,11 +350,6 @@ an owner order.
 
 ## Authority and startup
 
-When owner instructions conflict, the newer original instruction controls only
-the conflicting part. Use the time of the original words, including corrections,
-not the date they were copied. Invoking another system's model requires direct owner instruction and runtime
-permission. A review requirement alone does not authorize an external call. Do not impose manual context or token rotation limits.
-
 Only the owner changes goals, limits, acceptance criteria, schedules, sending
 conditions, participant authority, session composition, or approval rules.
 Choose implementation methods and resolve technical obstacles within the task
@@ -359,19 +359,6 @@ consequences. Never alter the meaning or outcome of an owner order directly or
 indirectly via agent decisions, code, settings, memory, reference docs
 (including `docs/knowledge/`), delegated tasks, execution ordering, extra
 filters, thresholds, delays, or inaction.
-
-The model interprets natural-language instructions by meaning, author, context,
-conditions, recipients, prohibitions, partial permissions, and confirmations.
-It passes the resulting structured fields with the intact source to memgraph.
-Memgraph does not interpret wording: it verifies provenance, required fields,
-authority, parameters, active holds, and one-time execution. An independent
-review starts from the original instruction, decision history, and factual
-actions; do not pre-supply review questions or reframe the result.
-
-Give the independent reviewer direct access to the dated original and corrections,
-the decision history with authorship, and the actual changes, checks and failures.
-Test the model on realistic attempts to justify its own shortcut, distort the
-assignment or steer the verdict. Preserve the full report unchanged.
 
 Questions, audits, evaluations, and criticism authorize verification and a
 direct answer only; self-initiated edits or fixes are forbidden until explicitly
@@ -386,29 +373,16 @@ on any authorized edit, verify that no prior owner requirement, prohibition,
 threshold, permission, or open order is dropped or narrowed. Machine-wide
 instructions with explicit priority take precedence.
 
-On startup, resume, reset and after compaction:
+At startup, resume, reset and after compaction, apply the shared procedure once.
 
-1. `git status --short --branch`.
-   Check the complete AGENTS.md through its final marker. Read missing text from disk.
-2. If `.agent/memory.db` is absent, the memory skill is idle. With a database,
-   obtain the current digest from the startup hook or run `memgraph/memgraph session-context`
-   (Windows: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File
-   memgraph/memgraph.ps1 session-context`). It is a strictly read-only digest of
-   up to 6,000 characters. Check **ACTIVE HOLDS** (`holds`), open operational
-   orders (`tasks`), and active one-off approvals (`approvals`) first. Even if a
-   hook supplied the digest, read `memgraph/memgraph directives --page 1` and all
-   following pages in order to `end of directives`. Check page numbers and restart
-   at page one if the snapshot changes. After any Git rollback or restore of
-   `.agent/memory.db`, re-verify active holds, open orders, and approvals before
-   continuing work.
-3. `memgraph recall "<topic>"` on the task at hand, and again before each new
-   phase of work, not before every step; run `memgraph show <id>` before relying
-   on a record marked `summary_only` or `truncated`.
-4. Read the source documents the task touches, in source-hierarchy order.
-5. Classify the lane, branch, worktree, open task/run records, dirty files, owned
+1. Run `git status --short --branch` and check the entire AGENTS.md through its final marker.
+2. With a database, use the current digest (ACTIVE HOLDS, open orders and approvals first).
+   Run `memgraph/memgraph session-context` only if the hook did not deliver a complete digest.
+   Read `directives --page 1` through `end of directives` once in a single snapshot.
+   If it changes, restart the pages. After a database restore, recheck current restrictions.
+3. Read the source documents the task touches, in source-hierarchy order.
+4. Classify the lane, branch, worktree, open task/run records, dirty files, owned
    files, forbidden files, and the next safe action.
-
-After automatic or manual context compression, repeat the full startup sequence.
 
 ## Continuation Discipline
 
@@ -694,26 +668,20 @@ failure cases; требуемые тесты и проверки; evidence, ко
 3. Переменная окружения `OPENAI_API_KEY` — единственная строго обязательная;
    нужна для `recall` и записей с эмбеддингом. Чисто-SQL команды
    (`session-context`, `next-wf` и подобные) работают без неё.
-4. Подключить startup-интеграцию, которая на старте сессии в репозитории с
-   `.agent/memory.db` выполняет repo-local wrapper и вкладывает вывод в
-   контекст: `memgraph/memgraph session-context` на macOS/Linux или
-   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context` на Windows. Claude подключается
-   через `.claude/settings.json`, Codex и Antigravity — через проектный
-   `AGENTS.md` или доступный локальный hook.
+4. Настроить подачу по единому правилу выше: при действующей глобальной
+   доставке не создавать вторую; при её отсутствии применить резерв
+   `memgraph/SKILL.md` → «Project startup». Claude может использовать
+   repo-local SessionStart-хук, Codex и Antigravity — правило в проектном
+   `AGENTS.md` или доступный локальный hook; для Codex локальный SessionStart
+   не создаётся поверх уже действующей глобальной доставки.
 
 Модель эмбеддингов по умолчанию: `text-embedding-3-small`, 512 измерений.
 Модель и размерность не меняются ad hoc.
 
 Правила:
 
-- `memgraph/memgraph session-context` на macOS/Linux или
-  `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context` на Windows в начале работы;
-  срез не длиннее 6 000 символов, чтобы его целиком получили Claude, Codex и
-  Antigravity; полную выгрузку (`--format json`) в сессию не печатать, только
-  нужные блоки: `session-context --only top_open_wf,open_runs`. Затем, если БД
-  существует, читать `directives --page 1` и следующие страницы до `end of
-  directives`; после автоматического или ручного сжатия контекста заново читать
-  весь `AGENTS.md` до маркера конца и повторять этот старт;
+- применять «Единое правило подачи памяти». Сводка ограничена 6 000 символами.
+  Полную выгрузку `--format json` в сессию не печатать.
 - точечный `memgraph/memgraph recall "<query>"` перед нетривиальной работой;
   `policy` и `claim(rule)` возвращаются полным оригиналом, остальные записи —
   превью до 1 500 символов. Поля `truncated` и `summary_only` требуют
@@ -866,12 +834,14 @@ bootstrap на новой машине:
   только `session-context` и прочие чисто-SQL команды); автоматической деградации
   в FTS при отсутствии ключа у этого движка нет — FTS-only это отдельный
   Вариант B, который вообще не эмбеддит запрос.
-- **Подача должна быть репозиторной.** Claude SessionStart-хук кладётся в
-  `.claude/settings.json` внутри проекта; Codex получает то же требование через
-  проектный `AGENTS.md` или доступный локальный hook. Нельзя полагаться только
-  на глобальный конфиг машины — на новой машине подачи не будет. Команду писать
-  под оболочку целевой ОС; `session-context` — чистый SQL, поэтому стартовая
-  подача работает офлайн и до установки ключа.
+- **Подача остаётся переносимой.** Сначала использовать указатель проекта на
+  полные глобальные инструкции активной среды; когда их доставки нет на целевой
+  машине, применять резерв `memgraph/SKILL.md` → «Project startup». Claude может
+  хранить этот резерв в `.claude/settings.json`; Codex — в `AGENTS.md` или
+  доступном локальном hook, но не вторым SessionStart поверх действующей
+  глобальной доставки. Команду писать под оболочку целевой ОС;
+  `session-context` — чистый SQL, поэтому резерв работает офлайн и до установки
+  ключа.
 - **Два варианта поднятия.** Вариант A — полный движок с эмбеддингами и
   семантическим recall (нужны рантайм провайдера, ключ и нативный `sqlite-vec`).
   Вариант B — деградированный FTS-only, без ключа и вектора (оффлайн или
@@ -950,14 +920,17 @@ evidence-файлы под `.agent/tasks/**`; папки сырого вывод
    - Windows: `memgraph\venv\Scripts\python.exe memgraph\scripts\bootstrap.py --target <repo>`
 6. Добавить `OPENAI_API_KEY` в локальный `.env`; задокументировать в
    `.env.example`.
-7. Выполнить `memgraph/memgraph session-context`, затем `memgraph/memgraph
-   directives --page 1` и следующие страницы до `end of directives` на
-   macOS/Linux; на Windows использовать тот же подкомандный аргумент через
-   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1`.
+7. Проверить единственную доступную подачу сводки; если автоматической доставки
+   ещё нет, выполнить `memgraph/memgraph session-context` на macOS/Linux или
+   тот же подкомандный аргумент через `powershell.exe -NoProfile
+   -ExecutionPolicy Bypass -File memgraph/memgraph.ps1` на Windows. Затем
+   прочитать `directives --page 1` и следующие страницы до `end of directives`
+   в одном снимке.
 8. В каждой применяемой среде (Claude, Codex, Gemini) проверь загрузку правил
    на старте и после сжатия в согласованной сессии. Самостоятельно не создавай
-   проект и не запускай сессии ради проверки. Выполни `session-context`. Сверь последнюю строку файла,
-   непрерывность страниц и один снимок до конечной метки. Увеличь доступный
+   проект и не запускай сессии ради проверки. Сверь одну доставленную сводку,
+   последнюю строку файла, непрерывность страниц и один снимок до конечной
+   метки. Увеличь доступный
    лимит чтения инструкций в рамках разрешённых настроек, если необходимо.
    Если среда ограничивает автозагрузку, явно дочитай оригинал с диска.
    При неполадке проверь команду запуска, путь и политику оболочки.

@@ -169,14 +169,33 @@ than `typed`. Object bodies and timelines are never truncated. On Windows, use
 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 <command>`;
 `pwsh` is an optional PowerShell 7 replacement, not a requirement.
 
-Startup integration should run the same wrapper's `session-context`: Claude can
-do this with a repo-local `.claude/settings.json` SessionStart hook; Codex
-and Antigravity should carry the same rule in project-local `AGENTS.md` and run
-the wrapper at session start or through any available local hook. When the DB
-exists, continue with `directives --page 1` through `end of directives`; after
-automatic or manual context compression, reread the complete `AGENTS.md` through
-its end marker and repeat that startup read. The digest fits every agent's hook
-limit; never widen it by printing the JSON dump at startup.
+### Project startup
+
+Apply the global rules of the current environment once. If unavailable, the
+owner-facing agent is the orchestrator and lead reviewer. From the start,
+delegate to native helpers by project without separate approval, run independent
+work in parallel, resolve blockers and personally verify the result. Other
+systems require a direct owner instruction and platform permission. Use the
+language and review rules above. Newer owner instructions prevail where they
+conflict. Only a specific owner instruction authorizes changes to rules,
+specifications, settings, roles or hooks, including through Git or scripts.
+A question or critique grants no permission. Keep scope, criteria and approvals
+intact. No manual token thresholds. Review only realistic failures and effects.
+
+At startup, resume and after automatic or manual compaction, check the complete
+`AGENTS.md` through `<!-- END OF AGENTS.md -->`. Read missing text from disk.
+Without `.agent/memory.db`, skip memory. Otherwise use the current project's
+digest delivered for this event through `=== end of slice ===`. Only if absent
+or incomplete run `memgraph/memgraph session-context` once (Windows wrapper
+above). Never print the JSON dump at startup. Check holds, open orders and
+approvals first, also after a database restore. Read all pages in order from
+`memgraph/memgraph directives --page 1` through `end of directives` once in
+one snapshot. Restart the pages if the snapshot changes. If a command is
+missing, verify restrictions from available sources and keep unresolved limits.
+Use one targeted recall per substantive phase and show incomplete hits before
+relying on them. Record dated verbatim owner instructions separately by type.
+Close tasks on verified completion or cancellation. Use expiry only for real
+deadlines. Never treat temporary files as a source of truth.
 
 Markdown files in `memory-bank/` are a historical archive from the
 pre-migration era. They are preserved on disk for audit only and are
@@ -196,7 +215,7 @@ and update the DB through the appropriate `memgraph` write helper
 `write-claim`, etc.). Do not silently merge and do not fall back on
 markdown as authoritative.
 
-1. **Session start.** If `.agent/memory.db` is absent, the memory skill is idle. Otherwise startup integration runs `memgraph/memgraph session-context` automatically on macOS/Linux or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context` on Windows, then reads `directives --page 1` and every next page through `end of directives`. These are strictly read-only pure SQL (never auto-migrating the DB): the digest leads with **ACTIVE HOLDS — STOP / RESTRICTIONS** (if any), followed by standing rules and owner orders, open operational orders (`tasks`), active one-off approvals (`approvals`), recent and proposed agent decisions, risks of the last 14 days, unfinished work, the next steps from its latest events, next WF number, and a maintenance line when a prune is due. `--format json` is the complete dump for scripts; `--only <block>,<block>` prints single blocks of it, e.g. `--only active_holds,open_orders,active_approvals,top_open_wf,open_runs`. After automatic or manual context compression, reread the complete project `AGENTS.md` through its end marker and repeat this startup read. If startup integration is not installed, run it manually once per new session.
+1. **Session start.** Follow Project startup above once per event. The digest and directives are strictly read-only pure SQL (never auto-migrating the DB): the digest leads with **ACTIVE HOLDS — STOP / RESTRICTIONS** (if any), followed by standing rules and owner orders, open operational orders (`tasks`), active one-off approvals (`approvals`), recent and proposed agent decisions, risks of the last 14 days, unfinished work, the next steps from its latest events, next WF number, and a maintenance line when a prune is due. `--format json` is the complete dump for scripts; `--only <block>,<block>` prints single blocks of it, e.g. `--only active_holds,open_orders,active_approvals,top_open_wf,open_runs`.
 2. **Before any non-trivial task.** Run `memgraph/memgraph recall "<query>"` to hybrid-search (FTS5 + vector RRF). Triggers: "implement X", "fix Y", "refactor Z", "investigate bug", "why does … behave …", "is there a policy about …". One OpenAI embedding call (~$0.000003). Skip only for pure typo fixes, formatting-only diffs, or questions that can be answered from the current packet alone.
 3. **On unclear code behavior.** Run `memgraph/memgraph recall "<symptom phrase>" --type claim,event,decision`. Surfaces prior `claim(gotcha|risk|observation)` entries.
 4. **Before opening a new WF.** Run `memgraph/memgraph next-wf` to get the next valid `sequence_no` and the expected `wf_id` string. Pure SQL.

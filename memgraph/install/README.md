@@ -97,12 +97,10 @@ memory is a healthy state.
 
 Shared rule for every agent:
 
-    If `.agent/memory.db` is absent, the memory skill is idle. If it exists, run
-    the wrapper's `session-context` command at session start, then read
-    `directives --page 1` and every next page through `end of directives`; use
-    the wrapper for all recall/write operations. After automatic or manual
-    context compression, reread the complete project AGENTS.md through its end
-    marker and repeat that startup read. Never call `scripts/*.py` directly.
+    Follow Project startup in SKILL.md. Use one digest per event, with a
+    manual call only if no complete current digest arrived. Read all directives
+    in one snapshot. Use the wrapper for all reads and writes. Never call
+    scripts/*.py directly.
 
 For Claude, put the hook in the PROJECT's `.claude/settings.json` — NOT the
 global machine config, or it will not move between machines. Use
@@ -116,10 +114,10 @@ command at this wrapper:
 - Windows where Claude runs hooks under Git Bash can call the built-in shell:
   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context`
 
-For Codex, put the shared rule in project-local `AGENTS.md` under Startup
-Discipline and run the same wrapper command at session start (or through any
-available local hook). Keep `CLAUDE.md` as `@AGENTS.md` so Claude reads the same
-runtime rule.
+For Codex, check the existing machine-wide SessionStart hook first.
+Never register a second provider for the same event. Refer to the shared
+startup rule in `AGENTS.md` and keep `CLAUDE.md` as `@AGENTS.md`.
+The project wrapper still reads that project's own database.
 
 Antigravity (`agy`) reads `AGENTS.md` from the start folder up to the repository
 root, so the same startup rule covers it.

@@ -1,6 +1,6 @@
 # Agent Operating Instructions
 
-Агент, общающийся с владельцем, — оркестратор и ведущий ревьюер. Он обязан с начала работы привлекать штатных субагентов своей среды без отдельного согласования, распределять между ними задачи по проектам, вести независимые части параллельно, разбирать блокеры и лично проверять результаты перед приёмкой.
+Обязательное делегирование с начала работы, роль оркестратора и ведущего ревьюера, полномочия, смысл поручений и полное стартовое чтение — по глобальной инструкции своей среды (`~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md` или `~/.gemini/GEMINI.md`). Если она недоступна, примени `Project startup` в `memgraph/SKILL.md`.
 
 This repository maintains the portable `memgraph` memory kit and its canonical
 project-memory doctrine. Keep instructions universal for Claude, Codex, Gemini
@@ -8,19 +8,9 @@ project-memory doctrine. Keep instructions universal for Claude, Codex, Gemini
 
 ## Startup Discipline
 
-At startup and after compaction, check the full AGENTS.md through its final
-marker. Read missing text from disk. Only direct owner instructions authorize
-specific changes to rules, roles, hooks and agent settings. Questions and
-feedback grant no such permission.
-
 1. Run `git status --short --branch`.
-2. If `.agent/memory.db` exists, run `memgraph/memgraph session-context` on
-   macOS/Linux or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File
-   memgraph/memgraph.ps1 session-context` on Windows. If it does not exist, the
-   memory skill is idle for this repo. With a database, also read all pages of
-   `memgraph/memgraph directives --page 1` through `end of directives` in one
-   snapshot. Restart the sequence if it changes. Use `show <id>` before acting
-   on a `summary_only` or `truncated` result.
+2. Follow the common startup procedure. Without `.agent/memory.db`, skip memory.
+
 3. Read the sections of `project-memory-structure-instruction.md` and the files
    under `memgraph/` that the task touches; read the doctrine whole only when
    changing the doctrine itself.
