@@ -488,8 +488,9 @@ every line, put `keep ` before each record that a future session may need, delet
 the lines you did not read; `memgraph prune --apply FILE`; then `prune --pairs`:
 close replaced agent records with a `supersedes` edge. Commit
 `.agent/memory.db`, and pack the history with `git gc --prune=never`: every
-commit stores the whole DB file. An owner order is closed only by the owner's
-newer words: take such pairs, and unclear ones, to the owner. Old process records
+commit stores the whole DB file. Only a newer owner instruction can supersede a standing rule.
+Refer unresolved pairs to the owner. Close operational orders on verified
+completion or cancellation. Old process records
 leave search but stay in the DB (`recall --archived`; `prune --restore <id>`
 returns a claim, an event or a review).
 
