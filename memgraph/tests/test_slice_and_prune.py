@@ -34,7 +34,7 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         self.db.execute("INSERT INTO embedding_meta VALUES (?, 'h', 'm', 512, ?)", (oid, ts))
         return oid
 
-    def _claim(self, kind: str, text: str, age_days: int, valid_until=None) -> int:
+    def _claim(self, kind: str, text: str, age_days: int, valid_until=None, *, actor="agent", scope="") -> int:
         ts = self.now - age_days * DAY
         oid = self._object("claim", text, ts)
         self.db.execute(
@@ -42,6 +42,8 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
             " created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
             (oid, kind, text, ts, valid_until, ts, ts),
         )
+        if kind in ("fact", "observation", "status") and actor:
+            MEMGRAPH._record_provenance(self.db, oid, actor=actor, scope=scope, verbatim_text=text, ts=ts)
         return oid
 
     def _decision(self, title: str, status: str = "active") -> int:
@@ -185,10 +187,10 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         kept = [linked, self._claim("observation", "fresh", 29), self._claim("fact", "fact", 89),
                 self._claim("rule", "rule", 400), self._claim("gotcha", "gotcha", 400),
                 self._claim("risk", "risk", 400),
-                self._claim("fact", "Owner instruction, quoted verbatim: x", 400),
-                self._claim("observation", "Распоряжение владельца: не трогать", 400),
-                self._claim("observation", "2026-11-12. Владелец уточнил: «так не надо»", 400),
-                self._claim("status", "Owner ratification on 2026-07-19: approved", 400)]
+                self._claim("fact", "Owner instruction, quoted verbatim: x", 400, actor="owner"),
+                self._claim("observation", "Распоряжение владельца: не трогать", 400, actor="owner"),
+                self._claim("observation", "2026-11-12. Владелец уточнил: «так не надо»", 400, actor="owner"),
+                self._claim("status", "Owner ratification on 2026-07-19: approved", 400, actor="owner")]
         rows = self.db.execute("SELECT COUNT(*) FROM claims").fetchone()[0]
 
         preview = self._run_cli("prune")
@@ -212,8 +214,8 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         self.assertEqual(self._run_cli("recall", "act", "--archived")["count"], 1)
 
     def test_by_default_only_step_logs_leave_by_age(self) -> None:
-        log = [self._claim("fact", "Observed result: push done. Next safe action: verify", 200),
-               self._claim("observation", "Наблюдаемый результат: готово. Следующее действие: пуш", 60),
+        log = [self._claim("fact", "Observed result: push done. Next safe action: verify", 200, scope="step_log"),
+               self._claim("observation", "Наблюдаемый результат: готово. Следующее действие: пуш", 60, scope="step_log"),
                self._claim("status", "queue", 60)]
         kept = [self._claim("fact", "Камера робота отдаёт застывшие координаты", 400),
                 self._claim("observation", "Компания вела наружную рекламу 1999-2005", 400)]
@@ -550,14 +552,16 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         with mock.patch.dict(os.environ, {"MEMGRAPH_REPO_ROOT": str(worktree)}):
             self._list_refused(self.repo / "due.txt")
 
-    def test_a_record_that_mentions_the_owner_never_leaves(self) -> None:
+    def test_prune_respects_provenance_and_manual_retention(self) -> None:
         task = self._task("WF-1", "accepted")
         kept = [self._claim("observation", "Следующее действие: пуш. Пользователь: только чтение", 90),
                 self._claim("fact", "Observed result: the user refused. Next action: stop", 400),
-                self._claim("status", "Заказчик ответил", 90), self._claim("status", "ВЛАДЕЛЕЦ: стоп", 90),
+                self._claim("status", "Заказчик ответил", 90, actor=None), self._claim("status", "ВЛАДЕЛЕЦ: стоп", 90, actor="owner"),
                 self._event("Владелец принял", "", 90, task), self._event("done", "ask the owner", 90, task),
                 self._review("Оператор вернул на доработку", 90, task), self._review("ok", 90, task),
                 self._event("принято", "", 90, task), self._event("связано", "", 90, task)]
+        # A reviewer explicitly retained the historical references to the owner.
+        self.db.executemany("UPDATE index_docs SET tags='noprune' WHERE object_id=?", [(i,) for i in kept[4:7]])
         self.db.execute("UPDATE review_gates SET reviewer_agent='owner' WHERE object_id=?", (kept[-3],))
         self.db.execute("UPDATE orchestration_events SET agent_role='owner' WHERE object_id=?", (kept[-2],))
         MEMGRAPH.add_relation(self.db, self._decision("d"), "relates_to", kept[-1])
@@ -792,7 +796,8 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         # Targeted verified approval authorizes write-relation
         app_sup = self._run_cli(
             "create-approval", "--actor", "owner", "--action", "supersede_directive",
-            "--question", f"Заменить правило #{old}?", "--answer", sup_text,
+            "--question", sup_text, "--answer", sup_text,
+            "--decision-json", json.dumps({"kind": "replace", "project": self.repo.name, "target_id": old}),
             "--params", json.dumps({"target_id": old}),
             "--verify-session-log", str(log_file),
         )
@@ -808,7 +813,8 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         # Owner-authorized retraction requires targeted verified approval.
         app_ret = self._run_cli(
             "create-approval", "--actor", "owner", "--action", "retract_relation",
-            "--question", f"Восстановить правило #{old}?", "--answer", ret_text,
+            "--question", ret_text, "--answer", ret_text,
+            "--decision-json", json.dumps({"kind": "restore", "project": self.repo.name, "target_id": old}),
             "--params", json.dumps({"target_id": old}),
             "--verify-session-log", str(log_file),
         )
@@ -826,7 +832,8 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
 
         app_sup2 = self._run_cli(
             "create-approval", "--actor", "owner", "--action", "supersede_directive",
-            "--question", f"Повторно заменить правило #{old}?", "--answer", sup_text2,
+            "--question", sup_text2, "--answer", sup_text2,
+            "--decision-json", json.dumps({"kind": "replace", "project": self.repo.name, "target_id": old}),
             "--params", json.dumps({"target_id": old}),
             "--verify-session-log", str(log_file),
         )
@@ -916,7 +923,8 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
                 with mock.patch.object(MEMGRAPH, "_trusted_transcript", side_effect=lambda path: path == log.resolve()):
                     app = self._run_cli(
                         "create-approval", "--actor", "owner", "--action", "retire_policy",
-                        "--question", f"Заменить правило #{old}?", "--answer", answer,
+                        "--question", answer, "--answer", answer,
+                        "--decision-json", json.dumps({"project":self.repo.name, "kind":"replace", "target_id":old}),
                         "--params", json.dumps({"target_id":old}), "--verify-session-log", str(log))
                     with log.open("a", encoding="utf-8") as stream:
                         stream.write("\n" + json.dumps({"type":"USER_INPUT", "source":"USER_EXPLICIT",

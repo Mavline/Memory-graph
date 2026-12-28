@@ -13,6 +13,10 @@ paginated `directives`, hybrid recall, document/archive ingestion
 (`ingest-docs`), index verification (`verify-doc-index`), explicit idempotent
 migration (`migrate`), and `prune`.
 
+Models interpret natural-language owner input. The wrapper preserves the
+original source and enforces only technical provenance, supplied parameters,
+holds, and protection against repeated execution.
+
 ## Contents
 
 - `project-memory-structure-instruction.md` — canonical doctrine for project

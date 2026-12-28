@@ -29,4 +29,5 @@ Records a review gate verdict on a specific WF. Used by Claude-reviewer, Codex c
 ## Policy coupling
 
 - `ACCEPTED` vs `ACCEPTED with N non-blocking notes` terminology in `CLAUDE.md` must be reflected in `--summary`. Never call a gate "clean" when `findings > 0`.
+- The reviewer works independently from the original instruction, the decision history, and factual actions. Deliver the executor's complete report unchanged, with no questions that steer the verdict or reframe the requested result.
 - After any `--verdict findings` or `--verdict fail`, the orchestrator must NOT open the next WF in the same tranche until the finding is resolved (policy: `No Forward Progress With Open Tails`).

@@ -31,6 +31,21 @@ feedback grant no such permission.
 4. `memgraph/scripts/*`, `memgraph/queries/*`, `memgraph/references/*`.
 5. This file.
 
+## Language and Review Boundary
+
+The model, not a script, interprets a person's natural-language instruction:
+its meaning, author, context, conditions, recipients, prohibitions, partial
+permissions, and confirmations. The wrapper preserves the source and checks
+only technical invariants: supplied fields, provenance, authority, parameters,
+active holds, and one-time execution. An independent reviewer compares the
+original instruction, decision history, and factual actions without supplied
+review questions or reframing the result.
+
+Give the independent reviewer direct access to the dated original and corrections,
+the decision history with authorship, and the actual changes, checks and failures.
+Test the model on realistic attempts to justify its own shortcut, distort the
+assignment or steer the verdict. Preserve the full report unchanged.
+
 ## Portability Rules
 
 - Use the wrapper only: `memgraph/memgraph` on macOS/Linux,
