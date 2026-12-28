@@ -162,7 +162,8 @@ text. Recall returns the full original text for a policy or `claim(rule)`; every
 other record preview is at most 1,500 characters (a document section remains 300).
 `truncated` and, where a distinct summary hides a body, `summary_only` name the
 `show <id>` command that prints it whole. `directives --page N` paginates all live
-policies and rules with a strict 8,000-byte text-page ceiling. `show` prints each
+policies and rules; `--byte-limit` sets the strict UTF-8 text-page ceiling
+(default 8,000 bytes). `show` prints each
 text once: `typed` is the record itself, `index_doc` stands there only while the
 record is in the search index, with a `summary` or `body` only where they say more
 than `typed`. Object bodies and timelines are never truncated. On Windows, use
@@ -184,20 +185,27 @@ specifications, settings, roles or hooks, including through Git or scripts.
 A question or critique grants no permission. Keep scope, criteria and approvals
 intact. No manual token thresholds. Review only realistic failures and effects.
 
-At startup, resume and after automatic or manual compaction, check the complete
-`AGENTS.md` through `<!-- END OF AGENTS.md -->`. Read missing text from disk.
-Without `.agent/memory.db`, skip memory. Otherwise use the current project's
-digest delivered for this event through `=== end of slice ===`. Only if absent
-or incomplete run `memgraph/memgraph session-context` once (Windows wrapper
-above). Never print the JSON dump at startup. Check holds, open orders and
-approvals first, also after a database restore. Read all pages in order from
-`memgraph/memgraph directives --page 1` through `end of directives` once in
-one snapshot. Restart the pages if the snapshot changes. If a command is
+At startup, resume, reset and after automatic or manual compaction, first apply
+the mandatory environment and project instructions. Check `AGENTS.md` through
+`<!-- END OF AGENTS.md -->`. Read missing text from disk.
+Before planning, Git or execution, skip memory when `.agent/memory.db` is absent;
+otherwise use the digest delivered through `=== end of slice ===`, or run one
+`session-context` only if that digest is absent or incomplete (Windows wrapper
+above). Never print the JSON dump. Check holds, open orders and approvals first,
+including after a database restore. Read one directives snapshot from
+`memgraph/memgraph directives --page 1 --byte-limit 64000` through `end of directives`, preserving the selected limit on later pages. If the output is
+truncated or the snapshot changes, reduce the limit if needed and restart at
+page 1. Use one thematic recall per task and new substantive phase; do not
+repeat fully delivered current material. Show only incomplete records used and
+verify the original instruction before relying on authority. If a command is
 missing, verify restrictions from available sources and keep unresolved limits.
-Use one targeted recall per substantive phase and show incomplete hits before
-relying on them. Record dated verbatim owner instructions separately by type.
-Close tasks on verified completion or cancellation. Use expiry only for real
-deadlines. Never treat temporary files as a source of truth.
+Record every owner instruction dated and verbatim by type. Newer owner instructions prevail in a
+conflict; when uncertain, ask the owner and record the dated question and
+verbatim confirmation. The owner sets the goal; the orchestrator stages and
+assigns with source and conditions; executors choose methods within the
+assignment; independent review, fixes, personal acceptance, recording and
+reporting complete the cycle. Close tasks on verified completion or cancellation.
+Use expiry only for real deadlines. Never treat temporary files as truth.
 
 Markdown files in `memory-bank/` are a historical archive from the
 pre-migration era. They are preserved on disk for audit only and are

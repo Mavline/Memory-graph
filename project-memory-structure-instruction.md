@@ -65,12 +65,9 @@ markdown/json файлов, никаких параллельных «памят
 
 ### Единое правило подачи памяти
 
-На старте, при возобновлении, сбросе и после сжатия нужна одна актуальная
-сводка проекта. Если глобальный хук уже покрывает событие, не дублируй его
-в проекте. При отсутствии полной сводки один раз выполни `session-context`
-через обёртку проекта. Полный порядок чтения файла и всех страниц распоряжений
-задан глобальной инструкцией среды. На машине без неё используй переносимый
-раздел `Project startup` в `memgraph/SKILL.md`.
+После обязательных инструкций следуй разделу `Project startup` в
+`memgraph/SKILL.md` до планирования, Git и исполнения. Если глобальный хук уже
+доставил полную сводку, не дублируй его в проекте; без базы память пропускается.
 
 ## Разделение поверхностей: `CLAUDE.md`, `AGENTS.md`, стратегические документы
 
@@ -361,11 +358,10 @@ threshold, permission, or open order is dropped or narrowed. Machine-wide
 instructions with explicit priority take precedence.
 
 At startup, on resume or reset, and after compaction, follow these steps.
-1. Run `git status --short --branch`.
-2. Apply the shared startup procedure once (ACTIVE HOLDS, open orders and approvals first).
-3. Read the source documents the task touches, in source-hierarchy order.
-4. Classify the lane, branch, worktree, open task/run records, dirty files, owned
-   files, forbidden files, and the next safe action.
+1. Apply the shared startup procedure once (ACTIVE HOLDS, open orders and approvals first).
+2. Run `git status --short --branch`, read touched sources in
+hierarchy order, and classify the lane, branch, worktree, open records, dirty
+files, owned and forbidden files, and next safe action.
 
 ## Source Hierarchy
 
@@ -889,8 +885,9 @@ evidence-файлы под `.agent/tasks/**`; папки сырого вывод
    ещё нет, выполнить `memgraph/memgraph session-context` на macOS/Linux или
    тот же подкомандный аргумент через `powershell.exe -NoProfile
    -ExecutionPolicy Bypass -File memgraph/memgraph.ps1` на Windows. Затем
-   прочитать `directives --page 1` и следующие страницы до `end of directives`
-   в одном снимке.
+   прочитать все страницы directives по порядку с лимитом `--byte-limit 64000`
+   до `end of directives`, сохраняя выбранный лимит; при усечении или смене
+   снимка начать снова с первой страницы.
 8. В каждой применяемой среде (Claude, Codex, Gemini) проверь загрузку правил
    на старте и после сжатия в согласованной сессии. Самостоятельно не создавай
    проект и не запускай сессии ради проверки. Сверь одну доставленную сводку,
@@ -962,6 +959,11 @@ decisions, claims, задачи и события — каждая запись 
 записать в memgraph, закоммитить, запушить.
 
 ## Модель сотрудничества (ведущий и исполнитель)
+
+Владелец определяет цель, ограничения и критерии. Оркестратор по принятому
+пути определяет этапы и раздаёт работу с источником и условиями; исполнители
+выбирают способы в рамках задания. Независимое ревью, исправления, личная
+приёмка, запись результата и отчёт завершают цикл.
 
 Когда над проектом работают несколько агентов, роли фиксируются явно. Типовая
 расстановка — ведущий координирует работу, ведёт ревью и держит общий контекст,

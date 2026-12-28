@@ -8,10 +8,9 @@ project-memory doctrine. Keep instructions universal for Claude, Codex, Gemini
 
 ## Startup Discipline
 
-1. Run `git status --short --branch`.
-2. Follow the common startup procedure. Without `.agent/memory.db`, skip memory.
-
-3. Read the sections of `project-memory-structure-instruction.md` and the files
+1. Apply the shared startup procedure once before planning, Git or execution.
+2. Run `git status --short --branch`, then read the sections of
+   `project-memory-structure-instruction.md` and the files
    under `memgraph/` that the task touches; read the doctrine whole only when
    changing the doctrine itself.
 
