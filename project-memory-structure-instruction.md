@@ -220,8 +220,8 @@ markdown/json файлов, никаких параллельных «памят
 Запись стареет двумя путями, и у каждого своё средство:
 
 - **По времени.** Следы процесса через месяц только мешают поиску: статусы,
-  события, вердикты и спецификации закрытых задач старше 30 дней, а из фактов и
-  наблюдений — только записи с явным `--scope step_log` (30 и 90 дней
+  события, вердикты и спецификации закрытых задач старше 30 дней, а из наблюдений и
+  фактов — только записи с явным `--scope step_log` (30 и 90 дней
   соответственно). Для статуса учитывается автор; старые claims без provenance
   защищены. По возрасту никогда не уходят решения, правила, риски, ловушки,
   требования, ограничения, события, вердикты и спецификации незаконченной
@@ -342,6 +342,12 @@ in memory; an ordinary task is not a policy, and an agent decision never becomes
 an owner order.
 
 ## Authority and startup
+
+When owner instructions conflict, the newer original instruction controls only
+the conflicting part. Use the time of the original words, including corrections,
+not the date they were copied. Call another model only on the owner's direct
+instruction and within runtime permissions. A review requirement alone does
+not authorize a call. Do not impose manual context or token rotation limits.
 
 Only the owner changes goals, limits, acceptance criteria, schedules, sending
 conditions, participant authority, session composition, or approval rules.
