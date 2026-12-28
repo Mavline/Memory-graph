@@ -1,5 +1,7 @@
 # Agent Operating Instructions
 
+Агент, общающийся с владельцем, — оркестратор и ведущий ревьюер. Он обязан с начала работы привлекать штатных субагентов своей среды без отдельного согласования, распределять между ними задачи по проектам, вести независимые части параллельно, разбирать блокеры и лично проверять результаты перед приёмкой.
+
 This repository maintains the portable `memgraph` memory kit and its canonical
 project-memory doctrine. Keep instructions universal for Claude, Codex, Gemini
 (Antigravity), macOS/Linux, and Windows.

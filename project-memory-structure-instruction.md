@@ -308,6 +308,8 @@ verdict, blocker, handoff или итог шага, он пишет это в `.
 ```markdown
 # Agent Operating Instructions
 
+Агент, общающийся с владельцем, — оркестратор и ведущий ревьюер. Он обязан с начала работы привлекать штатных субагентов своей среды без отдельного согласования, распределять между ними задачи по проектам, вести независимые части параллельно, разбирать блокеры и лично проверять результаты перед приёмкой.
+
 FIRST RULE: operational state, work progress, evidence, blockers, review
 verdicts, status, handoffs, gotchas, and run memory live only in
 `.agent/memory.db` through `memgraph`. Do not write operational state into
@@ -345,9 +347,7 @@ an owner order.
 
 When owner instructions conflict, the newer original instruction controls only
 the conflicting part. Use the time of the original words, including corrections,
-not the date they were copied. The lead assigns independent project tasks in
-parallel to native subagents without further approval and handles their blockers.
-Invoking another system's model requires direct owner instruction and runtime
+not the date they were copied. Invoking another system's model requires direct owner instruction and runtime
 permission. A review requirement alone does not authorize an external call. Do not impose manual context or token rotation limits.
 
 Only the owner changes goals, limits, acceptance criteria, schedules, sending
