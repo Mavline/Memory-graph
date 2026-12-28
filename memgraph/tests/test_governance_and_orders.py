@@ -26,6 +26,7 @@ DAY = 86400
 class GovernanceAndOrdersTests(EndToEndLifecycleTests):
     def setUp(self) -> None:
         super().setUp()
+        self._write_project_config(self.repo)
         self.now = int(time.time())
         self.db_path = self.repo / ".agent" / "memory.db"
         self.db = self._db()
@@ -54,6 +55,23 @@ class GovernanceAndOrdersTests(EndToEndLifecycleTests):
         center = mock.patch.object(MEMGRAPH, "_session_log_center_db", side_effect=fixture_center)
         center.start()
         self.addCleanup(center.stop)
+
+    def _write_project_config(self, repo: Path) -> None:
+        (repo / "memgraph-projects.json").write_text(json.dumps({
+            "version": 1,
+            "projects": {
+                "freelance": {
+                    "aliases": ["фриланс", "фрилансе", "фриланса", "фрилансу"],
+                    "actions": ["send_bid", "send_proposal", "buy_connects"],
+                },
+                "videomaker_app": {"aliases": ["видеомейкеру"]},
+                "scribe": {"aliases": ["скрайбу"]},
+                "my-job-search-state": {
+                    "aliases": ["поиску работы", "поиска работы"],
+                    "actions": ["send_job_application"],
+                },
+            },
+        }, ensure_ascii=False), encoding="utf-8")
 
     def _owner_log(
         self,
@@ -148,6 +166,7 @@ class GovernanceAndOrdersTests(EndToEndLifecycleTests):
         self.addCleanup(d.cleanup)
         repo = Path(d.name)
         (repo / ".agent").mkdir()
+        self._write_project_config(repo)
         db_path = repo / ".agent" / "memory.db"
         schema_sql = _VEC_STANZA.sub(
             "CREATE TABLE memory_vec(rowid INTEGER PRIMARY KEY, embedding TEXT);",
@@ -1556,6 +1575,7 @@ class GovernanceAndOrdersTests(EndToEndLifecycleTests):
         self.addCleanup(tmp.cleanup)
         vm_repo = Path(tmp.name) / "videomaker_app"
         (vm_repo / ".agent").mkdir(parents=True)
+        self._write_project_config(vm_repo)
         vm_db = vm_repo / ".agent" / "memory.db"
         conn = sqlite3.connect(str(vm_db))
         conn.executescript(v1_sql)
@@ -3447,10 +3467,97 @@ class GovernanceAndOrdersTests(EndToEndLifecycleTests):
                                 "--verbatim", "Да", "--verify-session-log", log)
             self.assertEqual((raw["verification_level"], raw["session_log_event"]), ("verified", ""))
 
+    def test_final_question_after_explanation_binds_short_answer_on_both_paths(self):
+        q = "Купить 100 коннектов за 15 долларов?"
+        intro = "Можно подождать или пополнить баланс. С карты спишут 15 долларов. Рекомендую пополнить.\n"
+        args = ["create-approval", "--actor", "owner", "--project", "freelance", "--action", "buy_connects",
+                "--operation", "spend", "--params", '{"bundle":100}', "--currency", "USD",
+                "--question", q, "--answer", "Да", "--max-amount"]
+        for mode in ("log", "utterance"):
+            log = self._owner_log("Да", prev_question=intro + q, fmt="codex")
+            source = ["--verify-session-log", log]
+            if mode == "utterance":
+                u = self._run_cli("record-utterance", "--actor", "owner", "--source-ref", "owner:recheck",
+                                  "--verbatim", "Да", *source)
+                source = ["--utterance-id", str(u["utterance_id"])]
+            self.assertEqual(self._run_cli_with_exit(*args, "20", *source)[1], 3)
+            a = self._run_cli(*args, "15", *source)
+            self.assertTrue(a["decision_bound"])
+            self.assertEqual(self._run_cli_with_exit(*args, "15", "--verify-session-log", log)[1], 3)
+        for index, prefix in enumerate(("Купить сейчас или подождать? ", "Только после проверки. ",
+                                        "Если хватит денег. ", "Сначала согласуй с руководителем. ",
+                                        "Пока не покупай. ")):
+            log = self._owner_log("Да", prev_question=prefix + q)
+            self.assertEqual(self._run_cli_with_exit(*args, "15", "--verify-session-log", log)[1], 3)
+            utterance = self._run_cli("record-utterance", "--actor", "owner", "--source-ref", f"owner:blocked-{index}",
+                                      "--verbatim", "Да", "--verify-session-log", log)
+            self.assertEqual(self._run_cli_with_exit(*args, "15", "--utterance-id",
+                                                     str(utterance["utterance_id"]))[1], 3)
+
+    def test_natural_orders_still_require_exact_material_terms(self):
+        def issue(text, project, action, operation, params, *opts):
+            return self._run_cli_with_exit(
+                "create-approval", "--actor", "owner", "--project", project, "--action", action,
+                "--question", "Выполнить?", "--answer", text, "--params", json.dumps(params),
+                "--verify-session-log", self._owner_log(text), *opts,
+                *(["--operation", operation] if operation else []))[1]
+
+        for text in ("Хорошо, купи 100 Connects за $15.", "Купи 100 коннектов за 15 долларов!",
+                     "Купи 100 Connects за 15 $", "Купи 100 Connects за 15 USD"):
+            for bundle, price, code in [(100, "15", 0), (200, "15", 3), (100, "25", 3)]:
+                self.assertEqual(issue(text, "freelance", "buy_connects", "spend", {"bundle": bundle},
+                                       "--max-amount", price, "--currency", "USD"), code, text)
+        for text in ("Не покупай 100 Connects за $15", "Купи 100 Connects за 15 долларов, если хватит",
+                     "Купи 100 Connects за 15 долларов?", "Сколько стоят 100 Connects за $15?"):
+            self.assertEqual(issue(text, "freelance", "buy_connects", "spend", {"bundle": 100},
+                                   "--max-amount", "15", "--currency", "USD"), 3)
+        for text in ("Отправь отклик в REST Solution.", "Да, отправь REST Solution"):
+            for name, project, code in [("REST Solution", "my-job-search-state", 0),
+                                        ("REST", "my-job-search-state", 3), ("REST Solution", "freelance", 3)]:
+                self.assertEqual(issue(text, project, "send_job_application", "send", {"recipient": name}), code)
+        for text in ("Отмени оставшиеся 5 вакансий из поручения № 27.", "Остальные 5 заявок по поручению #27 отменяем."):
+            self.assertEqual(issue(text, self.repo.name, "cancel_order_items", "", {"target_id": 27}), 0)
+            self.assertEqual(issue(text, self.repo.name, "cancel_order_items", "", {"target_id": 72}), 3)
+        title = "scribe — gpt-5.6-terra — ревью"
+        params = {"model": "gpt-5.6-terra", "role": "ревью", "window_name": title}
+        for label in [title, '"' + title.replace(" — ", " - ") + '"']:
+            self.assertEqual(issue("Закрой окно " + label, "scribe", "window_close", "window_close", params), 0)
+        msg = "Открой окно scribe с моделью sonnet и ролью ревью без подтверждений."
+        launch = {"permission_mode": "dangerously-skip-permissions", "model": "sonnet", "role": "ревью"}
+        self.assertEqual(issue(msg, "scribe", "window_launch", "window_launch", launch), 0)
+        self.assertEqual(issue(msg, "scribe", "window_launch", "window_launch", dict(launch, cli="codex")), 3)
+
+    def test_release_all_operation_names_and_project_aliases(self):
+        labels = {"поиск": "search", "подготовку": "prepare", "отправку": "send",
+                  "траты": "spend", "выкладку": "deploy", "публикацию": "publish",
+                  "открытие окон": "window_launch", "закрытие окон": "window_close",
+                  "автономный запуск": "autonomous_run"}
+        self.assertEqual(set(labels.values()), set(MEMGRAPH.VALID_HOLD_OPERATIONS) - {"all"})
+        for label, op in [*labels.items(), ("", "all")]:
+            msg = f"Сними запрет на {label} во фрилансе." if label else "Возобнови фриланс."
+            for project, scope, code in [("freelance", op, 0), ("scribe", op, 3),
+                                         ("freelance", "all", 0 if not label else 3)]:
+                self.assertEqual(self._run_cli_with_exit(
+                    "create-approval", "--actor", "owner", "--project", project, "--action", "lift_hold",
+                    "--question", "Снять запрет?", "--answer", msg, "--params", json.dumps({"operations": [scope]}),
+                    "--verify-session-log", self._owner_log(msg))[1], code, (msg, project, scope))
+
+    def test_obsolete_accepts_descriptive_status_and_reference_without_open_work(self):
+        def item(evidence, reason="Заказчик закрыл вакансию"):
+            return json.dumps([{"id": "job", "reason": reason, "closure_type": "closed_by_external",
+                                "evidence": evidence}])
+        good = "На странице заказа Upwork написано «Job is no longer available». https://example.org/jobs/42"
+        result = MEMGRAPH._parse_tracked_items(item(good), kind="obsolete", where="test")
+        self.assertEqual(result[0]["evidence"], good)
+        for evidence in ("Job is not closed.", "Job is still open.", "https://example.org/jobs/closed",
+                         "Вакансия закрыта? Ждём ответа.", "Job closed. Retry tomorrow.", "Статус неизвестен"):
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                MEMGRAPH._parse_tracked_items(item(evidence), kind="obsolete", where="test")
+
     def test_wf17_confirmation_binds_whole_prior_question(self):
         terms = {"action": "send_message", "project": "example", "operation": "send",
                  "params": {"recipient": "reviewer", "target_id": 123}}
-        question = "Подтвердить действие " + json.dumps(terms, ensure_ascii=False, sort_keys=True) + "?"
+        question = "Отправить сообщение № 123 получателю reviewer в проекте example?"
         log = self._owner_log("Да", prev_question=question)
         for recipient, code in (("customer", 3), ("reviewer", 0)):
             params = dict(terms["params"], recipient=recipient)
@@ -3564,19 +3671,27 @@ class GovernanceAndOrdersTests(EndToEndLifecycleTests):
                              "--parts-json", json.dumps([part]), "--no-embed")[1], 3)
 
     def test_reported_project_stop_is_bound_to_its_recipient(self):
+        self._run_cli("write-entity", "--type", "project", "--name", "archive",
+                      "--aliases", '["архиву"]')
+        wrong_project = "other_project"
         for target, text in (("videomaker_app", "Я сказал видеомейкеру ничего не делать."),
                              ("videomaker_app", "«Я сказал видеомейкеру ничего не делать»"),
                              ("videomaker_app", "Владелец, дословно: «Я сказал видеомейкеру ничего не делать.»"),
                              ("freelance", "Я уже сказал фрилансу ничего не делать."),
+                             ("scribe", "Я сказал скрайбу ничего не делать."),
+                             ("my-job-search-state", "Поиску работы стоп."),
+                             ("my-job-search-state", "Я сказал поиску работы ничего не делать."),
+                             ("my-job-search-state", "В проекте поиска работы ничего не делать."),
+                             ("archive", "Я сказал архиву ничего не делать."),
                              ("demo_app", "Я сказал проекту demo_app ничего не делать.")):
             args = ["--actor", "owner", "--verbatim", text]
             direct = ["set-hold", *args, "--reason", "Test", "--operations", "search"]
-            self.assertEqual(self._run_cli_with_exit(*direct, "--project", "scribe")[1], 3)
+            self.assertEqual(self._run_cli_with_exit(*direct, "--project", wrong_project)[1], 3)
             self.assertEqual(self._run_cli(*direct, "--project", target)["operations"], ["all"])
             for op in ("search", "send", "autonomous_run"):
                 self.assertEqual(self._run_cli_with_exit(
                     "check-hold", "--project", target, "--operation", op)[1], 10)
-            for project, op, rc in (("scribe", "all", 3), (target, "search", 3), (target, "all", 0)):
+            for project, op, rc in ((wrong_project, "all", 3), (target, "search", 3), (target, "all", 0)):
                 part = dict(category="temporary_hold", verbatim=text, operations=op,
                             reason="Test", project=project)
                 self.assertEqual(self._run_cli_with_exit(
@@ -3587,6 +3702,29 @@ class GovernanceAndOrdersTests(EndToEndLifecycleTests):
             "set-hold", "--actor", "owner", "--project", "freelance", "--operations", "send",
             "--reason", "Test", "--dry-run", "--verbatim", "Я сказал с этой заявкой ничего не делать."
         )["operations"], ["send"])
+
+    def test_project_configuration_resolves_only_trusted_aliases(self):
+        self.assertEqual(MEMGRAPH._project_aliases()["фрилансу"], "freelance")
+        self.assertEqual(MEMGRAPH._action_project("send_bid"), "freelance")
+        self.assertEqual(MEMGRAPH._action_project("window_launch"), self.repo.name.casefold())
+        path = self.repo / "memgraph-projects.json"
+        path.write_text(json.dumps({
+            "version": 1,
+            "projects": {
+                "freelance": {"aliases": ["общий"]},
+                "scribe": {"aliases": ["общий"]},
+            },
+        }, ensure_ascii=False), encoding="utf-8")
+        self.assertNotIn("общий", MEMGRAPH._project_aliases())
+        self.assertEqual(MEMGRAPH._release_decision("Возобнови общий."), {})
+
+    def test_full_stop_without_settings_requires_the_canonical_project_name(self):
+        (self.repo / "memgraph-projects.json").unlink()
+        text = "Проект demo_app остановить полностью."
+        args = ["set-hold", "--actor", "owner", "--reason", "Test", "--operations", "search", "--verbatim", text]
+        self.assertEqual(self._run_cli_with_exit(*args, "--project", "scribe")[1], 3)
+        hold = self._run_cli(*args, "--project", "demo_app")
+        self.assertEqual(hold["operations"], ["all"])
 
     def test_m7_timed_hold_preserves_the_stated_deadline(self):
         args = ["set-hold", "--actor", "owner", "--project", "freelance", "--operations", "send",

@@ -257,16 +257,21 @@ VALID_OBSOLETE_CLOSURE_TYPES = (
     "out_of_scope_verified",
     "target_unavailable",
 )
-# Whole external statuses. A word inside an explanation is never a closure.
-_CLOSURE_STATUSES = {
-    "closed_by_external": {"вакансия закрыта", "вакансия закрыта работодателем",
-                           "вакансия снята с публикации работодателем", "closed by employer",
-                           "closed", "no longer accepting applications", "expired", "filled"},
-    "already_applied": {"отклик уже отправлен", "already applied"},
-    "duplicate": {"дубликат", "duplicate", "dup"},
-    "out_of_scope_verified": {"вне согласованных критериев", "out of scope"},
-    "target_unavailable": {"объявление удалено", "404", "404 not found", "removed"},
+# A reference may accompany a status but cannot supply one through its URL.
+_CLOSURE_FACTS = {
+    "closed_by_external": r"закрыт[ао]?|снят[ао]? с публикации|closed|expired|filled|"
+                          r"no longer (?:accepting applications|available)|job (?:has )?ended",
+    "already_applied": r"отклик уже отправлен|уже откликнул\w*|already applied",
+    "duplicate": r"дубликат|duplicate|dup",
+    "out_of_scope_verified": r"вне согласованных критериев|out of scope",
+    "target_unavailable": r"объявление удалено|404|removed|not found|no longer available",
 }
+_OPEN_STATUS_RE = re.compile(
+    r"\b(?:не (?:была? |будет )?(?:закрыт\w*|снят\w*|удален\w*|ист[её]к\w*|дубликат)|"
+    r"открыт[аоы]?|при[её]м продолжается|рассматривает кандидатов|"
+    r"(?:not|isn['’]t|never) (?:yet )?(?:closed|filled|expired|removed|a duplicate)|"
+    r"open|still (?:available|accepting)|will (?:be )?closed)\b", re.I,
+)
 _USER_REQUEST_TAG_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
 _INFO_REQUEST_OPENING_RE = re.compile(
     r"^(?:покажи|напомни|расскажи|объясни|скажи|подскажи|проверь\s+статус|"
@@ -276,9 +281,10 @@ _INFO_REQUEST_OPENING_RE = re.compile(
 )
 _FULL_PROJECT_STOP_RE = re.compile(
     r"(?:^|[«.!?;]\s*)(?:(?:я\s+сказал\s+)?проект\s+[\w.-]+\s+остановить\s+полностью|"
-    r"(?:(?:во?\s+(?:проекте\s+)?(?:[a-z0-9_.-]+|фрилансе)|"
+    r"во?\s+(?:проекте\s+)?(?P<recipient_in>[\w.-]+)\s+ничего\s+не\s+дела(?:й|ть)|"
     r"(?:я\s+(?:уже\s+)?сказала?\s+)?(?:проекту\s+)?"
-    r"(?P<recipient>видеомейкеру|фрилансу|[a-z0-9_][a-z0-9_.-]*))\s+)?ничего\s+не\s+дела(?:й|ть))"
+    r"(?P<recipient_to>[\w.-]+)\s+ничего\s+не\s+дела(?:й|ть)|"
+    r"ничего\s+не\s+дела(?:й|ть))"
     r"(?=\s*(?:[.!;»]|$|,\s*поиск\s+в\s+том\s+числе))", re.I,
 )
 _CLAUSE_NEGATION_RE = re.compile(
@@ -554,6 +560,104 @@ def resolve_db_path() -> Path:
                 code=2,
             )
     return expected
+
+
+def _project_settings() -> Dict[str, Dict[str, List[str]]]:
+    """Load the target project's trusted project/action map, if it has one."""
+    path = target_repo_root() / "memgraph-projects.json"
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        die(f"invalid project settings: {exc}", where="project-config", code=3)
+    if not isinstance(raw, dict) or raw.get("version") != 1 or not isinstance(raw.get("projects"), dict):
+        die("project settings require version 1 and a projects object", where="project-config", code=3)
+    settings: Dict[str, Dict[str, List[str]]] = {}
+    for raw_name, raw_project in raw["projects"].items():
+        if not isinstance(raw_name, str) or not raw_name.strip() or not isinstance(raw_project, dict):
+            die("project settings contain an invalid project", where="project-config", code=3)
+        name = raw_name.strip().casefold()
+        aliases = raw_project.get("aliases", [])
+        actions = raw_project.get("actions", [])
+        if name in settings or not isinstance(aliases, list) or not isinstance(actions, list):
+            die("project settings contain duplicate or invalid aliases/actions", where="project-config", code=3)
+        if any(not isinstance(value, str) or not value.strip() for value in [*aliases, *actions]):
+            die("project settings aliases/actions must be non-empty strings", where="project-config", code=3)
+        settings[name] = {
+            "aliases": [value.strip().casefold() for value in aliases],
+            "actions": [value.strip().casefold() for value in actions],
+        }
+    return settings
+
+
+def _project_alias_candidates() -> List[Tuple[str, str]]:
+    return [
+        (alias, canonical)
+        for canonical, value in _project_settings().items()
+        for alias in (canonical, *value["aliases"])
+    ]
+
+
+def _unique_project_aliases(candidates: Iterable[Tuple[str, str]]) -> Dict[str, str]:
+    names: Dict[str, Set[str]] = {}
+    for alias, canonical in candidates:
+        normalized = alias.strip().casefold()
+        if normalized:
+            names.setdefault(normalized, set()).add(canonical.strip().casefold())
+    return {alias: next(iter(projects)) for alias, projects in names.items() if len(projects) == 1}
+
+
+def _project_aliases() -> Dict[str, str]:
+    """Trusted configuration aliases only; entities never select an action project."""
+    return _unique_project_aliases(_project_alias_candidates())
+
+
+def _action_project(action: str) -> str:
+    """Resolve an action only from trusted settings, otherwise keep this repository."""
+    action = action.strip().casefold()
+    projects = {
+        canonical for canonical, value in _project_settings().items()
+        if action in value["actions"]
+    }
+    if len(projects) > 1:
+        die(f"action '{action}' belongs to multiple projects", where="project-config", code=3)
+    return next(iter(projects), target_repo_root().name.casefold())
+
+
+def _implicit_action_project(action: str) -> str:
+    project = _action_project(action)
+    return target_repo_root().name if project == target_repo_root().name.casefold() else project
+
+
+def _hold_project_aliases() -> Dict[str, str]:
+    """Entity aliases identify a reported stop only; they never route an action."""
+    candidates = _project_alias_candidates()
+    db_path = resolve_db_path()
+    if not db_path.is_file():
+        return _unique_project_aliases(candidates)
+    try:
+        conn = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)
+        try:
+            rows = conn.execute(
+                "SELECT canonical_name, aliases_json FROM entities "
+                "WHERE entity_type='project' AND status='active'"
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return _unique_project_aliases(candidates)
+    for canonical, aliases_json in rows:
+        try:
+            aliases = json.loads(aliases_json or "[]")
+        except json.JSONDecodeError:
+            continue
+        if isinstance(canonical, str) and isinstance(aliases, list):
+            candidates.extend(
+                (alias, canonical) for alias in (canonical, *aliases)
+                if isinstance(alias, str)
+            )
+    return _unique_project_aliases(candidates)
 
 
 def resolve_vec_path() -> Optional[Path]:
@@ -1819,7 +1923,7 @@ def _split_clauses_polarity(text: str) -> Tuple[List[str], List[str]]:
         c = part.strip()
         if not c:
             continue
-        if _CLAUSE_NEGATION_RE.search(c) or _FULL_PROJECT_STOP_RE.search(c):
+        if _CLAUSE_NEGATION_RE.search(c) or _is_full_project_stop(c):
             neg.append(c)
         else:
             aff.append(c)
@@ -1837,9 +1941,17 @@ def _extract_mentioned_operations(text: str) -> Set[str]:
 
 
 def _last_question(text: str) -> str:
-    """Only an intact question, never an arbitrary substring of the assistant's turn."""
-    question = _normalize_verbatim(text)
-    return question if question.endswith("?") else ""
+    """Keep one complete final question. Conditions in its preamble remain binding."""
+    parts = re.split(r"(?<=[.!?])\s+|\n+", text.strip())
+    if not parts or not text.strip().endswith("?") or text.count("?") != 1:
+        return ""
+    context = _normalize_verbatim(" ".join(parts[:-1]))
+    if (_STOP_OR_REFUSAL_RE.search(context) or re.search(r"\bне (?:покупай|отправляй|открывай|закрывай|трать)\b", context, re.I)
+            or re.search(r"\b(?:если|при условии|после|только при|только когда|не раньше|"
+                         r"сначала|сперва|предварительно|дожд\w*|согласуй\w*|до (?:проверки|согласования)|"
+                         r"при наличии|кроме|за исключением|unless|only if|after|first)\b", context, re.I)):
+        return ""
+    return _normalize_verbatim(parts[-1])
 
 
 def _question_matches_assistant_turn(question: str, prev_assistant_text: str) -> bool:
@@ -1847,43 +1959,86 @@ def _question_matches_assistant_turn(question: str, prev_assistant_text: str) ->
 
 
 def _release_decision(text: str) -> Dict[str, Any]:
-    """Consume one project and the entire operation list, including any qualifier."""
-    names = {"поиск": "search", "подготовку": "prepare", "отправку": "send"}
-    head, comma, tail = text.partition(", ")
-    if not comma and head.startswith(("снимай ", "снять ")) and " стоп в " in head:
-        label, project = head.split(" ", 1)[1].rsplit(" в ", 1)
-        if " " not in project and label.endswith(" стоп"):
-            return {"kind": "release", "project": project, "hold_reason": label, "operations": ["all"]}
-    verb, _, body = head.partition(" ")
-    if verb not in ("возобнови", "возобновляем", "возобновить", "сними"):
+    """Bind the named project and every operation, including partial releases."""
+    verb, _, body = text.partition(" ")
+    if verb not in ("возобнови", "возобновляем", "возобновить", "сними", "снимай", "снять"):
         return {}
-    if verb == "сними":
+    aliases = _project_aliases()
+    if verb in ("сними", "снимай", "снять"):
+        label, sep, name = body.rpartition(" в ")
+        if sep and label.endswith(" стоп") and re.fullmatch(r"[\w.-]+", name):
+            project = aliases.get(name)
+            if project is None and name == target_repo_root().name.casefold():
+                project = name
+            if project:
+                return {"kind": "release", "project": project, "hold_reason": label, "operations": ["all"]}
+            return {}
         if not body.startswith("запрет на "):
             return {}
         body = body[len("запрет на "):]
-    words = body.removesuffix(" сейчас").split()
-    if not words:
+    body, limited, only = body.partition(", только ")
+    body, barred, exclusion = body.partition(", отправку не открывай")
+    if exclusion:
         return {}
-    project = words.pop()
-    if words and words[-1] in ("в", "во"):
-        words.pop()
-    scope = " ".join(words)
-    full = scope in ("всю работу", "проект", "всё", "все")
-    if comma:
-        if full and tail.startswith("только "):
-            scope, full = tail, False
-        elif tail != "отправку не открывай" or full:
+    body = body.removesuffix(" сейчас")
+    # Match the longest known name so that a multi-word alias is one target.
+    name = max((a for a in aliases if body == a or body.endswith(" " + a)),
+               key=len, default=body.split(" ")[-1])
+    scope = body.removesuffix(name).strip()
+    scope = re.sub(r"(?:^| )(?:во?|для)(?: проект[ае])?$", "", scope).strip()
+    full = scope in ("всю работу", "проект", "всё", "все") or (not scope and name in aliases)
+    if limited:
+        if not full:
             return {}
-    fields = scope.removeprefix("только ").split(" и ")
+        scope, full = only, False
+    project = aliases.get(name)
+    if project is None and name == target_repo_root().name.casefold():
+        project = name
+    if not name or project is None:
+        return {}
+    ops = set()
     if full:
-        ops = ["all"]
-    elif all(word in names for word in fields):
-        ops = sorted({names[word] for word in fields})
+        ops.add("all")
     else:
+        for item in re.split(r",\s*| и ", scope.removeprefix("только ")):
+            op = _release_operation(item)
+            if not op:
+                return {}
+            ops.add(op)
+    if barred and ({"all", "send"} & ops):
         return {}
-    if comma and tail == "отправку не открывай" and "send" in ops:
+    return {"kind": "release", "project": project, "operations": sorted(ops)}
+
+
+def _release_operation(item: str) -> str:
+    # Consume the full operation name, never a stem inside a condition.
+    if item in VALID_HOLD_OPERATIONS and item != "all":
+        return item
+    for op, pattern in _OPERATION_STEM_PATTERNS.items():
+        if pattern.fullmatch(item):
+            return op
+    return {"автономный запуск": "autonomous_run", "автономную работу": "autonomous_run",
+            "автономные запуски": "autonomous_run", "открытие окон": "window_launch",
+            "открытие окна": "window_launch", "закрытие окон": "window_close",
+            "закрытие окна": "window_close", "расходы": "spend"}.get(item, "")
+
+
+def _purchase_terms(body: str) -> Dict[str, Any]:
+    quantity, _, price = body.partition(" за ")
+    units, _, product = quantity.partition(" ")
+    if not units.isdecimal() or not re.fullmatch(r"connects|коннект(?:ы|а|ов)?", product):
         return {}
-    return {"kind": "release", "project": project, "operations": ops}
+    value = re.fullmatch(r"([$€£₽₪])?\s*(\d+(?:[.,]\d+)?)\s*([$€£₽₪]|[a-zа-я]+)?", price)
+    if not value or bool(value[1]) == bool(value[3]):
+        return {}
+    money = value[1] or value[3]
+    currencies = {"$": "USD", "€": "EUR", "£": "GBP", "₽": "RUB", "₪": "ILS",
+                  "доллар": "USD", "доллара": "USD", "долларов": "USD", "евро": "EUR"}
+    currency = currencies.get(money, money.upper())
+    if currency not in currencies.values() or not int(units):
+        return {}
+    return {"kind": "purchase", "bundle": int(units), "currency": currency,
+            "max_amount": float(value[2].replace(",", "."))}
 
 
 def _owner_decision(text: str, *, question: bool = False) -> Dict[str, Any]:
@@ -1896,10 +2051,10 @@ def _owner_decision(text: str, *, question: bool = False) -> Dict[str, Any]:
     elif "?" in raw:
         return {}
     raw = _strip_terminal_dot(raw).removesuffix("!")
-    if raw.casefold().startswith("да, "):
-        raw = raw[4:]
+    raw = re.sub(r"^(?:да|хорошо|ладно|ок(?:ей)?|пожалуйста),?\s+", "", raw, flags=re.I)
+    raw = raw.removesuffix(", пожалуйста")
     cmd = raw.casefold()
-    if cmd.startswith(("возобнов", "сним")):
+    if cmd.startswith(("возобнов", "сним", "снять ")):
         return _release_decision(cmd)
     verb, _, body = cmd.partition(" ")
     if verb in ("открой", "открыть", "закрой", "закрыть"):
@@ -1908,15 +2063,26 @@ def _owner_decision(text: str, *, question: bool = False) -> Dict[str, Any]:
             return {}
         label = body.removeprefix("одно ")[len("окно "):]
         if not opening:
-            # An exact window title is an object, not a bag of project/model/role words.
-            if label.startswith("«") and label.endswith("»"):
-                title = raw[raw.index("«")+1:-1]
-                parts = title.split(" — ")
-                if len(parts) == 3 and all(parts):
-                    return {"kind": "window_close", "project": parts[0].casefold(),
-                            "model": parts[1], "window_name": title, "role": parts[2]}
-            return {}
+            title = re.sub(r"^.*?окно ", "", raw, count=1, flags=re.I)
+            for left, right in (("«", "»"), ('"', '"'), ("“", "”")):
+                if title.startswith(left) and title.endswith(right):
+                    title = title[1:-1]
+                    break
+            parts = re.split(r"\s+[-–—]\s+", title)
+            if len(parts) != 3 or not all(parts):
+                return {}
+            return {"kind": "window_close", "project": parts[0].casefold(), "model": parts[1],
+                    "window_name": " — ".join(parts), "role": parts[2]}
         d = {"kind": "window_launch", "permission_mode": "default", "remote_control": ""}
+        if label.endswith(" без подтверждений"):
+            label = label.removesuffix(" без подтверждений")
+            d["permission_mode"] = "dangerously-skip-permissions"
+        label = re.sub(r" --(cli|effort|remote-control)=", r" --\1 ", label)
+        label, cli, program = label.replace(" через ", " --cli ").partition(" --cli ")
+        if cli:
+            if program not in ("codex", "claude"):
+                return {}
+            d["cli"] = program
         label, remote, name = label.partition(" --remote-control ")
         if remote:
             if not re.fullmatch(r"[\w.-]+", name):
@@ -1945,6 +2111,14 @@ def _owner_decision(text: str, *, question: bool = False) -> Dict[str, Any]:
                 d[field] = value
         return d
 
+    cancellation = re.fullmatch(
+        r"(отмени(?:ть)? |отменяем )?(?:остальн\w+|оставш\w+) (\d+) "
+        r"(?:ваканси\w*|отклик\w*|заяв\w*|пункт\w*|заказ\w*) (?:из|в|по) поручени[яию] [#№]?\s*(\d+)"
+        r"( отменяем| отмени(?:ть)?)?", cmd)
+    if cancellation and bool(cancellation[1]) != bool(cancellation[4]):
+        return {"kind": "cancel_order_items", "count": int(cancellation[2]),
+                "target_id": int(cancellation[3])}
+
     # Legacy short commands are accepted only if the entire object and destination parse.
     if cmd.startswith("повторно "):
         verb, _, body = body.partition(" ")
@@ -1968,11 +2142,6 @@ def _owner_decision(text: str, *, question: bool = False) -> Dict[str, Any]:
         if verb in ("отмени", "отменить") and not tail and body.startswith("поручение "):
             return dict(ref, kind="cancel_order")
         return {}
-    fields = cmd.split()
-    if (len(fields) == 7 and fields[0] == "остальные" and fields[1].isdecimal()
-            and fields[2:5] == ["вакансии", "из", "поручения"] and fields[6] == "отменяем"
-            and fields[5].lstrip("#№").isdecimal()):
-        return {"kind": "cancel_order_items", "count": int(fields[1]), "target_id": int(fields[5].lstrip("#№"))}
 
     if verb in ("отправь", "отправляй", "отправить", "одобряю") or cmd.endswith(" одобряю"):
         target = cmd.removesuffix(" одобряю") if cmd.endswith(" одобряю") else body
@@ -1980,19 +2149,19 @@ def _owner_decision(text: str, *, question: bool = False) -> Dict[str, Any]:
         if noun in ("заказ", "заказы", "заявку", "заявки"):
             target = value
         elif not target.startswith(("#", "№")):
-            if verb in ("отправь", "отправить") and re.fullmatch(r"[A-Za-z][\w.-]*", target):
-                return {"kind": "application", "recipient": raw.split()[-1]}
+            recipient = re.sub(r"^отправ(?:ь|ить) (?:отклик (?:в )?)?", "", raw, flags=re.I)
+            # Unquoted company words are a single recipient, not instructions or a list.
+            if verb in ("отправь", "отправить") and re.fullmatch(
+                    r"[A-Za-z][A-Za-z0-9.&-]*(?: [A-Za-z0-9][A-Za-z0-9.&-]*)*", recipient
+            ) and not re.search(r"\b(?:and|or|after|if|unless|tomorrow)\b", recipient, re.I):
+                return {"kind": "application", "recipient": recipient}
             return {}
         ids = [part.lstrip("#№ ") for part in target.replace(", ", " и ").split(" и ")]
         if all(i.isdecimal() for i in ids):
             return {"kind": "bid", "order_ids": ids}
         return {}
-    if verb in ("купи", "покупай", "купить") and len(fields) == 5 and fields[2:4] == ["connects", "за"]:
-        price = fields[4]
-        units = {"$": "USD", "€": "EUR", "£": "GBP", "₽": "RUB", "₪": "ILS"}
-        if fields[1].isdecimal() and price[0] in units and re.fullmatch(r"\d+(?:[.,]\d+)?", price[1:]):
-            return {"kind": "purchase", "bundle": int(fields[1]), "currency": units[price[0]],
-                    "max_amount": float(price[1:].replace(",", "."))}
+    if verb in ("купи", "покупай", "купить"):
+        return _purchase_terms(body)
     deployment = cmd.removeprefix("разрешаю ").removeprefix("подтверждаю ").split()
     if deployment and deployment[0] == "деплой" and deployment[-2:-1] in (["на"], ["в"]):
         prefix = deployment[1:-2]
@@ -2036,17 +2205,15 @@ def _validate_owner_authorization_semantics(
                 basis = reply
     terms = {"project": project, "action": action, "operation": operation, "params": params,
              "max_amount": max_amount, "currency": currency.strip(), "valid_until": valid_until}
-    # For arbitrary actions the complete proposal must be visible in the confirmed question.
-    if short and question.startswith("Подтвердить действие "):
-        explicit = {k: v for k, v in terms.items() if v is not None and v != ""}
-        canonical = json.dumps(explicit, ensure_ascii=False, sort_keys=True, separators=(", ", ": "))
-        require(question == f"Подтвердить действие {canonical}?", "confirmed terms differ from request")
-        require(operation and operation != "all" and params, "missing operation or target")
-        require(not ({"condition", "conditions", "not_before"} & params.keys()), "unresolved condition")
-        require(operation != "spend" or (max_amount and max_amount > 0 and currency), "missing spend limit")
-        require(operation != "deploy" or params.get("environment"), "missing deployment environment")
-        require(operation != "send" or any(params.get(k) for k in ("order_id", "recipient", "target_id")),
-                "missing dispatch target")
+    # Compare the visible proposal to typed terms. Never trust an agent-supplied paraphrase.
+    if short and action == "send_message" and operation == "send":
+        recipient, target = params.get("recipient"), params.get("target_id")
+        require(set(params) == {"recipient", "target_id"} and isinstance(target, int) and target > 0
+                and isinstance(recipient, str) and re.fullmatch(r"[\w.@+-]+(?: [\w.@+-]+)*", recipient)
+                and re.fullmatch(r"[\w.-]+", project), "missing or ambiguous message target")
+        require(_normalize_verbatim(question) ==
+                f"Отправить сообщение № {target} получателю {recipient} в проекте {project}?",
+                "confirmed terms differ from request")
         basis = {"kind": "confirmed_terms"}
     require(basis, "no complete, unconditional owner decision for this action")
     kind = basis["kind"]
@@ -2075,6 +2242,9 @@ def _validate_owner_authorization_semantics(
     act, op = action.strip(), operation.strip()
     require(max_amount is None or op == "spend", "spending requires a separate monetary decision")
     if basis.get("project"):
+        name = basis["project"]
+        if kind != "window_close":
+            basis["project"] = _project_aliases().get(name, name)
         require(basis["project"] == project.casefold(), "different project")
     if "project" in params:
         require(params["project"] == project.casefold(), "project differs in parameters")
@@ -2103,8 +2273,9 @@ def _validate_owner_authorization_semantics(
                 if field == "role" and not actual and not params.get("model"):
                     continue
                 require(actual == basis[field], f"window {field} differs from decision")
-        if kind == "window_launch" and "effort" not in basis:
-            require("effort" not in params, "window effort absent from decision")
+        if kind == "window_launch":
+            for field in ("effort", "cli"):
+                require(params.get(field) == basis.get(field), f"window {field} differs from decision")
         if params.get("project_path"):
             require(Path(params["project_path"]).name.casefold() == project.casefold(), "different project directory")
         if kind == "window_close":
@@ -2115,13 +2286,13 @@ def _validate_owner_authorization_semantics(
                                       "permission_mode", "remote_control", "cli"}, "unknown window parameters")
     elif kind == "bid":
         require(op == "send" and act in ("send_bid", "send_proposal"), "different dispatch operation")
-        require(project.casefold() == "freelance", "different bidding project")
+        require(project.casefold() == _action_project(act), "different bidding project")
         if not params and len(basis["order_ids"]) == 1:
             params["order_id"] = int(basis["order_ids"][0])
         require(set(params) == {"order_id"} and str(params["order_id"]) in basis["order_ids"],
                 "order id or recipient not approved")
     elif kind == "application":
-        require(op == "send" and act == "send_job_application" and project == "my-job-search-state",
+        require(op == "send" and act == "send_job_application" and project.casefold() == _action_project(act),
                 "different application operation")
         params.setdefault("recipient", basis["recipient"])
         require(params == {"recipient": basis["recipient"]}, "different recipient")
@@ -2136,7 +2307,7 @@ def _validate_owner_authorization_semantics(
         require(params == {"environment": basis["environment"]}, "different deployment target")
     elif kind == "purchase":
         require(op == "spend" and act in ("buy_connects", "buy_upwork_connects"), "different purchase operation")
-        require(project.casefold() in ("freelance", target_repo_root().name.casefold()), "different purchase project")
+        require(project.casefold() == _action_project(act), "different purchase project")
         require(params == {"bundle": basis["bundle"]} and currency.strip().upper() == basis["currency"]
                 and max_amount and 0 < max_amount <= basis["max_amount"], "different bundle, limit or currency")
     else:
@@ -2165,31 +2336,69 @@ def _stored_decision(conn: sqlite3.Connection, aid: int, where: str) -> Dict[str
     return decision
 
 
-def _named_hold_projects(text: str, project: str) -> Set[str]:
-    text = _normalize_verbatim(text).casefold()
-    identifier = r"([a-z0-9_][a-z0-9_.-]*[a-z0-9_-]|фриланс[еау]?)\b"
+def _stored_hold_projects() -> Set[str]:
+    db_path = resolve_db_path()
+    if not db_path.is_file():
+        return set()
+    try:
+        conn = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)
+        try:
+            projects = set()
+            for table in ("approvals", "holds"):
+                if _has_table(conn, table):
+                    projects.update(
+                        str(row[0]).strip().casefold()
+                        for row in conn.execute(f"SELECT DISTINCT project FROM {table} WHERE project != ''")
+                    )
+            return projects
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return set()
+
+
+def _resolve_project_aliases(text: str, aliases: Dict[str, str]) -> str:
+    if not aliases:
+        return text
+    names = "|".join(re.escape(alias) for alias in sorted(aliases, key=len, reverse=True))
+    return re.sub(r"(?<!\w)(" + names + r")(?!\w)", lambda match: aliases[match[1]], text)
+
+
+def _full_stop_projects(text: str) -> Set[str]:
+    return {
+        name.casefold()
+        for match in _FULL_PROJECT_STOP_RE.finditer(text)
+        for name in (match.group("recipient_in"), match.group("recipient_to"))
+        if name
+    }
+
+
+def _canonical_stop_projects(text: str, aliases: Dict[str, str]) -> Set[str]:
+    return {
+        canonical for canonical in set(aliases.values())
+        if re.search(
+            r"(?<!\w)" + re.escape(canonical) + r"(?!\w)\s+стоп(?=\s*(?:[.!;»]|$))", text
+        )
+    }
+
+
+def _is_full_project_stop(text: str, aliases: Optional[Dict[str, str]] = None) -> bool:
+    aliases = aliases if aliases is not None else _hold_project_aliases()
+    text = _resolve_project_aliases(_normalize_verbatim(text).casefold(), aliases)
+    return bool(_FULL_PROJECT_STOP_RE.search(text) or _canonical_stop_projects(text, aliases))
+
+
+def _named_hold_projects(text: str, project: str, *, aliases: Optional[Dict[str, str]] = None) -> Set[str]:
+    aliases = aliases if aliases is not None else _hold_project_aliases()
+    text = _resolve_project_aliases(_normalize_verbatim(text).casefold(), aliases)
+    known = {project.casefold(), *aliases.values(), *_stored_hold_projects()}
+    identifier = r"([\w][\w.-]*)\b"
     # A project addressed in a reported stop may occur only in the dative.
     # Do not treat a mention elsewhere in the message as an addressee.
-    aliases = {"видеомейкеру": "videomaker_app", "фрилансу": "freelance"}
-    recipients = {aliases.get(name, name) for m in _FULL_PROJECT_STOP_RE.finditer(text)
-                  if (name := m.group("recipient"))}
-    words = set(re.findall(r"\b" + identifier, text))
-    if not words:
-        return recipients
-    # A project with existing rights or restrictions can occur anywhere in the
-    # stop. An unfamiliar verb must not redirect that stop to a different project.
-    known = {"freelance", "my-job-search-state", target_repo_root().name.casefold(),
-             "фриланс", "фрилансе", "фриланса", "фрилансу"}
-    if words - known - {project.casefold()}:
-        db = sqlite3.connect(resolve_db_path().as_uri() + "?mode=ro", uri=True)
-        try:
-            for table in ("approvals", "holds"):
-                if _has_table(db, table):
-                    known.update(row[0].casefold() for row in db.execute(
-                        f"SELECT DISTINCT project FROM {table} WHERE project != ''"))
-        finally:
-            db.close()
-    named = (words & known) | recipients
+    named = _full_stop_projects(text) | _canonical_stop_projects(text, aliases)
+    for name in re.findall(r"\b" + identifier, text):
+        if name in known:
+            named.add(name)
     # Also match a first mention. A time or delivery channel after a preposition
     # does not name a project ("в 22", "в Telegram").
     quoted = r"[«\"'`]?" + identifier + r"[»\"'`]?"
@@ -2205,19 +2414,19 @@ def _named_hold_projects(text: str, project: str) -> Set[str]:
             or (prefix == "по" and name in ("connects", "api"))
         ):
             continue
-        named.add(name)
+        if name in known or re.fullmatch(r"[a-z0-9_][a-z0-9_.-]*", name):
+            named.add(name)
     return named
 
 
 def _validate_hold_project(text: str, project: str, *, where: str, full_message: str = "") -> None:
     # A stop can refer back to the project in the preceding instruction.
     # An explicit project in the stop itself takes precedence across projects.
-    named = _named_hold_projects(text, project)
+    aliases = _hold_project_aliases()
+    named = _named_hold_projects(text, project, aliases=aliases)
     if not named and full_message and full_message != text:
-        named = _named_hold_projects(full_message, project)
+        named = _named_hold_projects(full_message, project, aliases=aliases)
     for name in named:
-        if name in ("фриланс", "фрилансе", "фриланса", "фрилансу"):
-            name = "freelance"
         if name != project.casefold():
             die("hold project differs from the project named by the owner", where=where, code=3)
 
@@ -2265,13 +2474,13 @@ def _detect_unextracted_mixed_restriction(
     for clause in neg_clauses:
         # A balance/top-up checkpoint does not itself prohibit spending.
         restricted = re.sub(r"\bдо\s+(?:пополнения|проверки(?:\s+остатка)?)\s+connects\b", "", clause, flags=re.I)
-        # Project identifiers such as my-job-search-state do not prohibit search.
+        # A project identifier containing "search" is not a search restriction.
         restricted = re.sub(r"\b(?:во?|для|по|проекте)\s+[a-z0-9_]+(?:-[a-z0-9_]+)+\b", "", restricted, flags=re.I)
         # Only strip the object of "не отправляй", preserving "не готовь и не отправляй".
         restricted = re.sub(r"\b(не\s+(?:отправ|подава)\w*)\s+(?:уже\s+)?"
                             r"(?:подготовленн\w*\s+черновик\w*|подготовленн\w*|черновик\w*)\b",
                             r"\1", restricted, flags=re.I)
-        ops = {"all"} if _FULL_PROJECT_STOP_RE.search(clause) else _extract_mentioned_operations(restricted)
+        ops = {"all"} if _is_full_project_stop(clause) else _extract_mentioned_operations(restricted)
         if not ops and not re.search(r"ничего\s+не|запрещаю|остановить\s+полностью|do\s+not\s+send|don['’]?t\s+send", clause, re.I):
             continue
         if not any(clause.casefold() in text and ("all" in scope or ops <= scope) for text, scope in holds):
@@ -2346,14 +2555,15 @@ def _parse_tracked_items(
                 )
             if closure_type and closure_type not in VALID_OBSOLETE_CLOSURE_TYPES:
                 die("invalid closure_type", where=where, code=2)
-            statuses = _CLOSURE_STATUSES[closure_type or "closed_by_external"]
-            reason = _strip_terminal_dot(item_reason).casefold().removesuffix(" на linkedin")
-            quote = _strip_terminal_dot(evidence).casefold().removeprefix("linkedin: ")
-            quote = re.sub(r" \(\d{4}-\d{2}-\d{2}\)$", "", quote)
-            if reason not in statuses or (evidence and quote not in statuses):
-                die("closure reason and supplied status must both confirm the same outcome", where=where, code=3)
-            if not evidence and reason in ("вакансия закрыта", "closed", "дубликат", "duplicate", "dup"):
-                die("an external status or explicit employer closure is required", where=where, code=3)
+            def plain_status(value: str) -> str:
+                return _normalize_verbatim(re.sub(r"https?://\S+", "", value, flags=re.I)).casefold()
+            reason, quote = plain_status(item_reason), plain_status(evidence)
+            fact = _CLOSURE_FACTS[closure_type or "closed_by_external"]
+            if (_OPEN_STATUS_RE.search(f"{reason} {quote}") or "?" in reason + quote
+                    or not re.search(rf"\b(?:{fact})\b", quote or reason)
+                    or (not quote and _strip_terminal_dot(reason) in
+                        ("вакансия закрыта", "closed", "дубликат", "duplicate", "dup"))):
+                die("an objective external status consistent with the closure is required", where=where, code=3)
         item_rec: Dict[str, str] = {"id": item_id, "reason": item_reason}
         if closure_type:
             item_rec["closure_type"] = closure_type
@@ -10391,7 +10601,7 @@ def cmd_set_hold(args: argparse.Namespace) -> None:
         _validate_hold_origin(ver, project, ops, args.valid_until, where="set-hold")
     if not (args.verify_origin and ver.get("origin_type") == "hold"):
         # A whole-project stop also covers operations omitted by the caller.
-        if _FULL_PROJECT_STOP_RE.search(verbatim):
+        if _is_full_project_stop(verbatim):
             ops = ["all"]
         part = {"category": "temporary_hold", "verbatim": verbatim, "_ops": ops}
         if _detect_unextracted_mixed_restriction(verbatim, [part]):
@@ -11125,7 +11335,7 @@ def cmd_create_approval(args: argparse.Namespace) -> None:
         okind, onum, origin_ref_canon = _parse_origin_ref(origin_id_raw, where="create-approval")
         origin_id_int = onum if okind == "object" else None
 
-    project = (args.project or target_repo_root().name).strip()
+    project = (args.project or _implicit_action_project(action)).strip()
     verification_level = "declared"
     verified_at: Optional[int] = None
     session_log_ref = ""
@@ -12347,6 +12557,8 @@ def cmd_record_order(args: argparse.Namespace) -> None:
             elif pcat == "one_off_approval":
                 if not (str(part.get("action") or "").strip() and str(part.get("question") or "").strip()):
                     die(f"parts[{idx}] (one_off_approval) requires 'action' and 'question'", where="record-order", code=2)
+                if not str(part.get("project") or args.project or "").strip():
+                    norm_part["project"] = _implicit_action_project(str(part["action"]))
                 raw_op = str(part.get("operation") or "").strip()
                 if raw_op:
                     norm_part["_op"] = _validate_operations(raw_op, allow_multiple=False, where="record-order")[0]
