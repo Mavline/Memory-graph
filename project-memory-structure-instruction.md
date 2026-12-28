@@ -345,9 +345,10 @@ an owner order.
 
 When owner instructions conflict, the newer original instruction controls only
 the conflicting part. Use the time of the original words, including corrections,
-not the date they were copied. Call another model only on the owner's direct
-instruction and within runtime permissions. A review requirement alone does
-not authorize a call. Do not impose manual context or token rotation limits.
+not the date they were copied. The lead assigns independent project tasks in
+parallel to native subagents without further approval and handles their blockers.
+Invoking another system's model requires direct owner instruction and runtime
+permission. A review requirement alone does not authorize an external call. Do not impose manual context or token rotation limits.
 
 Only the owner changes goals, limits, acceptance criteria, schedules, sending
 conditions, participant authority, session composition, or approval rules.
