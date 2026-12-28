@@ -321,7 +321,7 @@ agent instruction file. When these instructions change, update `AGENTS.md`
 only.
 
 COLLABORATION RULE: when more than one agent works the project, fix the
-lead/reviewer and orchestrator/executor lanes explicitly and keep the tool
+lead, executor and reviewer responsibilities explicitly and keep the tool
 boundary asymmetric if the setup requires it. Coordination that the user has
 not delegated to direct agent-to-agent calls passes through the user as concise
 assignments, corrections, reviews, or next-step instructions. No agent kills or
@@ -384,7 +384,7 @@ conflict in memory and stop unless a higher-priority source resolves it.
 
 Operational state — progress, evidence, blockers, review verdicts, status,
 handoffs, gotchas, run memory — lives only in `.agent/memory.db`, only through the
-`memgraph` wrapper; never edit the DB by hand. Never put it into specs, PRDs,
+`memgraph` wrapper. Never put it into specs, PRDs,
 control docs, role files, or the task spec, which is only the initial frozen plan.
 
 **Write during the work**, at the moment the fact appears, with concrete evidence
@@ -964,8 +964,8 @@ decisions, claims, задачи и события — каждая запись 
 ## Модель сотрудничества (ведущий и исполнитель)
 
 Когда над проектом работают несколько агентов, роли фиксируются явно. Типовая
-расстановка: один агент — ведущий/ревьюер и владелец глобального контекста;
-другой — оркестратор/исполнитель атомарных change-set'ов. Ведущий не
+расстановка — ведущий координирует работу, ведёт ревью и держит общий контекст,
+исполнитель отвечает за отдельный блок изменений. Ведущий не
 переписывает код сам, кроме мелких безопасных исправлений и гигиены; он пишет
 точные задания, проверяет выполнение, ведёт приёмку.
 

@@ -174,8 +174,10 @@ than `typed`. Object bodies and timelines are never truncated. On Windows, use
 Apply the global rules of the current environment once. If unavailable, the
 owner-facing agent is the orchestrator and lead reviewer. From the start,
 delegate to native helpers by project without separate approval, run independent
-work in parallel, resolve blockers and personally verify the result. Other
-systems require a direct owner instruction and platform permission. Use the
+work in parallel, resolve blockers and personally verify the result.
+Use a model below the lead's tier for execution. Reviewers may be below or
+at the lead's tier. This takes precedence over earlier tier rules (2026-12-28).
+Other systems require a direct owner instruction and platform permission. Use the
 language and review rules above. Newer owner instructions prevail where they
 conflict. Only a specific owner instruction authorizes changes to rules,
 specifications, settings, roles or hooks, including through Git or scripts.
