@@ -313,13 +313,7 @@ verdict, blocker, handoff или итог шага, он пишет это в `.
 ```markdown
 # Agent Operating Instructions
 
-Обязательное делегирование с начала работы, роль оркестратора и ведущего ревьюера, полномочия, смысл поручений и полное стартовое чтение — по глобальной инструкции своей среды (`~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md` или `~/.gemini/GEMINI.md`). Если она недоступна, примени `Project startup` в `memgraph/SKILL.md`.
-
-FIRST RULE: operational state, work progress, evidence, blockers, review
-verdicts, status, handoffs, gotchas, and run memory live only in
-`.agent/memory.db` through `memgraph`. Do not write operational state into
-specs, PRDs, control docs, role files, or `.agent/tasks/<TASK_ID>/spec.md`; the
-task spec is only the initial frozen plan before coder handoff.
+Применяй глобальную инструкцию своей среды (`~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md` или `~/.gemini/GEMINI.md`). Если она недоступна, примени `Project startup` в `memgraph/SKILL.md`.
 
 CLAUDE_POINTER_RULE: `CLAUDE.md` is not a duplicate runtime prompt. It must
 contain exactly one line: `@AGENTS.md`. `AGENTS.md` is the canonical editable
@@ -344,27 +338,20 @@ keep them internal and continue using only `[wf-code=####]`.
 Status: project-agnostic runtime instructions. Product, architecture, content,
 platform, business rules and roadmap belong in `docs/spec.md` and approved
 documents. Missing product documents are `UNKNOWN`, not permission to invent
-them. Owner orders and accepted decisions are recorded verbatim and dated only
-in memory; an ordinary task is not a policy, and an agent decision never becomes
-an owner order.
+them.
 
 ## Authority and startup
 
-Only the owner changes goals, limits, acceptance criteria, schedules, sending
-conditions, participant authority, session composition, or approval rules.
-Choose implementation methods and resolve technical obstacles within the task
-without lowering owner criteria or substituting the goal. Reversibility never
-expands authority; admissibility of any decision is determined by its actual
-consequences. Never alter the meaning or outcome of an owner order directly or
-indirectly via agent decisions, code, settings, memory, reference docs
-(including `docs/knowledge/`), delegated tasks, execution ordering, extra
-filters, thresholds, delays, or inaction.
+Reversibility never expands authority. Assess the actual effects of changes,
+including indirect changes through reference documents, automation, delegation,
+ordering, filters, thresholds, delays or inaction. Preserve the goal, limits,
+schedules, sending conditions, participant authority, session composition,
+approval rules and acceptance criteria. Resolve technical obstacles within scope.
 
-Questions, audits, evaluations, and criticism authorize verification and a
-direct answer only; self-initiated edits or fixes are forbidden until explicitly
-ordered. On an owner complaint about an active action, pause the affected work
-while unrelated authorized tasks continue unless ordered otherwise. Finish-the-loop,
-commit, and push rules apply only to authorized work. Change instructions
+If an owner complaint concerns work in progress, pause the affected part and
+continue unrelated authorized work unless told otherwise. Questions, criticism,
+audits and evaluations authorize only a check and reply. Completion rules
+apply only to authorized changes. Edit instructions
 (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`), specifications (`docs/spec.md`),
 `docs/knowledge/session-messaging.md`, preferences, role files (`.claude/agents/`,
 `.codex/agents/`), agent settings, `.mcp.json`, and hooks only on an explicit
@@ -373,27 +360,12 @@ on any authorized edit, verify that no prior owner requirement, prohibition,
 threshold, permission, or open order is dropped or narrowed. Machine-wide
 instructions with explicit priority take precedence.
 
-At startup, resume, reset and after compaction, apply the shared procedure once.
-
-1. Run `git status --short --branch` and check the entire AGENTS.md through its final marker.
-2. With a database, use the current digest (ACTIVE HOLDS, open orders and approvals first).
-   Run `memgraph/memgraph session-context` only if the hook did not deliver a complete digest.
-   Read `directives --page 1` through `end of directives` once in a single snapshot.
-   If it changes, restart the pages. After a database restore, recheck current restrictions.
+At startup, on resume or reset, and after compaction, follow these steps.
+1. Run `git status --short --branch`.
+2. Apply the shared startup procedure once (ACTIVE HOLDS, open orders and approvals first).
 3. Read the source documents the task touches, in source-hierarchy order.
 4. Classify the lane, branch, worktree, open task/run records, dirty files, owned
    files, forbidden files, and the next safe action.
-
-## Continuation Discipline
-
-If the project is not complete and no active task remains, do not end with a
-passive status-only response. State the next safe options for continuation,
-ordered by practical priority, and identify which option can start immediately.
-
-Every readiness, status, blocker, or "not complete" report must include the
-next executable step or concrete handoff prompt in the same response. A
-status-only answer is invalid unless the project is complete or a real blocker
-prevents any next action.
 
 ## Source Hierarchy
 
@@ -529,9 +501,6 @@ fresh reviewer -> fixer if needed -> impacted tests -> fresh reviewer ->
 logical reviewer-lead
 ```
 
-The cycle ends only on a real blocker or after the declared logical block is
-verified, reviewed, recorded, committed and pushed.
-
 ## Role Boundaries
 
 - **Lead/orchestrator** reads sources, opens/closes memory records, freezes the
@@ -543,17 +512,13 @@ verified, reviewed, recorded, committed and pushed.
 - **Test-runner/verifier** is read-only for repo files and records significant
   evidence in memory.
 - **Reviewer** has fresh context, is read-only, and returns only `PASS`, `FAIL`,
-  or `UNKNOWN`. The reviewer independently compares the original instruction,
-  decision history, and factual actions, rather than a narrowed account from
-  the executor.
+  or `UNKNOWN`.
 - **Fixer** edits only directly affected owned files, then stops for independent
   impacted tests and a fresh review.
 
 No role may normalize a boundary violation into `PASS`. The builder does not
 collect or package reviewer evidence. Fixer sanity checks do not replace
-independent tests. Reviewers assess realistic code and user behavior and their
-consequences; they do not invent implausible or purely theoretical cases as
-findings or acceptance blockers.
+independent tests.
 
 ## Memgraph Output Hygiene
 
@@ -572,9 +537,9 @@ role, unprovable high-risk boundary.
 
 Every readiness, status or blocker report carries the next executable step, a
 ready-to-forward assignment, or the shortest question truly required to unblock;
-a status-only answer is valid only when the project is complete. With no active
-task left, name the next safe options by priority and which can start now. Do a
-safe minor fix instead of handing it off. If a blocker leaves a tail, report the
+a status-only answer is valid only when the project is complete or a real blocker
+prevents any next action. With no active task left, list safe options by priority
+and which can start now. Make safe minor fixes within scope. For a blocker, report the
 exact remaining command or prerequisite.
 
 ## Git
@@ -583,10 +548,10 @@ Dirty work may belong to the user or another lane: classify it before editing, d
 not revert or overwrite it, keep unrelated changes out of commits. Destructive git
 commands only when the user asks for that exact operation.
 
-Commit and push are part of done: after every completed logical change stage only
-the intended files, commit, push in the same turn. Exceptions: missing remote
-access, failed required verification, unresolved ownership conflict, an explicit
-latest user instruction not to push.
+If the environment lacks a global Git rule, stage only the intended files,
+commit each completed change and push it in the same turn. Exceptions are
+missing remote access, failed verification, unresolved ownership conflict
+or an explicit latest owner instruction to withhold a push.
 
 ## Runtime And Infrastructure
 
@@ -682,7 +647,7 @@ failure cases; требуемые тесты и проверки; evidence, ко
 
 - применять «Единое правило подачи памяти». Сводка ограничена 6 000 символами.
   Полную выгрузку `--format json` в сессию не печатать.
-- точечный `memgraph/memgraph recall "<query>"` перед нетривиальной работой;
+- при тематическом поиске `memgraph/memgraph recall "<query>"` записи
   `policy` и `claim(rule)` возвращаются полным оригиналом, остальные записи —
   превью до 1 500 символов. Поля `truncated` и `summary_only` требуют
   `memgraph/memgraph show <id>`; статус задачи, `run` и `tranche` обе команды

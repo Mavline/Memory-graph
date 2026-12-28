@@ -1,6 +1,6 @@
 # Agent Operating Instructions
 
-Обязательное делегирование с начала работы, роль оркестратора и ведущего ревьюера, полномочия, смысл поручений и полное стартовое чтение — по глобальной инструкции своей среды (`~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md` или `~/.gemini/GEMINI.md`). Если она недоступна, примени `Project startup` в `memgraph/SKILL.md`.
+Применяй глобальную инструкцию своей среды (`~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md` или `~/.gemini/GEMINI.md`). Если она недоступна, примени `Project startup` в `memgraph/SKILL.md`.
 
 This repository maintains the portable `memgraph` memory kit and its canonical
 project-memory doctrine. Keep instructions universal for Claude, Codex, Gemini
@@ -25,18 +25,9 @@ project-memory doctrine. Keep instructions universal for Claude, Codex, Gemini
 
 ## Language and Review Boundary
 
-The model, not a script, interprets a person's natural-language instruction:
-its meaning, author, context, conditions, recipients, prohibitions, partial
-permissions, and confirmations. The wrapper preserves the source and checks
-only technical invariants: supplied fields, provenance, authority, parameters,
-active holds, and one-time execution. An independent reviewer compares the
-original instruction, decision history, and factual actions without supplied
-review questions or reframing the result.
-
-Give the independent reviewer direct access to the dated original and corrections,
-the decision history with authorship, and the actual changes, checks and failures.
-Test the model on realistic attempts to justify its own shortcut, distort the
-assignment or steer the verdict. Preserve the full report unchanged.
+Keep interpretation outside the wrapper. Preserve the original source and
+validate only supplied fields, provenance, authority, parameters, active holds
+and single use. Preserve the evidence required for independent review.
 
 ## Portability Rules
 
@@ -63,8 +54,8 @@ assignment or steer the verdict. Preserve the full report unchanged.
 
 ## Git Discipline
 
-Stage only intentional source files, verify before committing, and keep generated
-archives/backups out of the repository. Commit and push to `origin/main` in the
-same turn: other machines and projects take the kit from GitHub.
+Keep generated archives and backups out of the repository. Other machines
+and projects take the kit from GitHub. Verify and deliver each change to
+`origin/main` this turn, staging only the intended source files.
 
 <!-- END OF AGENTS.md -->
