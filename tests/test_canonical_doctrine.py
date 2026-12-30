@@ -46,9 +46,8 @@ class CanonicalDoctrineTemplateTests(unittest.TestCase):
         marker = "```markdown\n# Agent Operating Instructions"
         self.assertIn(marker, doctrine)
         start = doctrine.index(marker) + len("```markdown\n")
-        end = doctrine.index("<!-- END OF AGENTS.md -->\n```", start) + len(
-            "<!-- END OF AGENTS.md -->"
-        )
+        end_line = "Конец AGENTS.md (шаблон 2026-12-29)."
+        end = doctrine.index(end_line + "\n```", start) + len(end_line)
         agents_template = doctrine[start:end] + "\n"
         self.assertIn("ACTIVE HOLDS", agents_template)
         self.assertIn("open-order", agents_template)
@@ -114,9 +113,9 @@ class CanonicalDoctrineTemplateTests(unittest.TestCase):
                 self.assertTrue(ver["ok"])
                 self.assertEqual(ver["indexed_sources"], 1)
                 self._run_cli(
-                    "record-order",
+                    "open-order",
                     "--actor", "owner",
-                    "--category", "operational_order",
+                    "--source-session", "test-session",
                     "--source-ref", "owner:2026-12-27",
                     "--title", "Первичная проверка",
                     "--verbatim", "Проверь окружение",

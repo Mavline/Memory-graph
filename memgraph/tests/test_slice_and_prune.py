@@ -46,6 +46,12 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
             MEMGRAPH._record_provenance(self.db, oid, actor=actor, scope=scope, verbatim_text=text, ts=ts)
         return oid
 
+    def _edge(self, source: int, relation: str, target: int) -> None:
+        """An edge as it lies in the DB, without the authority checks."""
+        self.db.execute(
+            "INSERT INTO relations(source_object_id, relation, target_object_id, status, created_at)"
+            " VALUES (?,?,?,'active',?)", (source, relation, target, self.now))
+
     def _decision(self, title: str, status: str = "active") -> int:
         oid = self._object("decision", title, self.now)
         self.db.execute(
@@ -54,6 +60,19 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
             (oid, title, title, title, status, self.now, self.now, self.now),
         )
         return oid
+
+    def test_manager_core_reminder_only_for_a_filled_core(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self.assertNotIn("Hub lead", MEMGRAPH.render_startup_slice(self.db, 0, root))
+            core = root / MEMGRAPH.MANAGER_CORE
+            core.parent.mkdir(parents=True)
+            core.write_text("# Шаблон\n<заполните>\n", encoding="utf-8")
+            self.assertNotIn("Hub lead", MEMGRAPH.render_startup_slice(self.db, 0, root))
+            core.write_text("# Правила\n\n" + MEMGRAPH.MANAGER_CORE_END + "\n", encoding="utf-8")
+            text = MEMGRAPH.render_startup_slice(self.db, 0, root)
+            self.assertIn(f"Hub lead: read {MEMGRAPH.MANAGER_CORE} in full", text)
+            self.assertLessEqual(len(text.encode("utf-8")), MEMGRAPH.SLICE_MAX_BYTES)
 
     def _empty_db(self) -> sqlite3.Connection:
         conn = sqlite3.connect(":memory:")
@@ -150,7 +169,7 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
 
         text = MEMGRAPH.render_startup_slice(self.db, 90 * 1024 * 1024)
 
-        self.assertLessEqual(len(text), MEMGRAPH.SLICE_MAX_CHARS)
+        self.assertLessEqual(len(text.encode("utf-8")), MEMGRAPH.SLICE_MAX_BYTES)
         self.assertIn("Правило 0", text)
         self.assertIn("more:", text)
         self.assertIn("Maintenance: 300 records", text)
@@ -161,7 +180,7 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
         old = self._claim("rule", "Старое правило", 5)
         new = self._claim("rule", "Новое правило", 1)
         self._claim("rule", "Просроченное правило", 3, valid_until=self.now - 10)
-        MEMGRAPH.add_relation(self.db, new, "supersedes", old, allow_owner_override=True)
+        self._edge(new, "supersedes", old)
 
         text = MEMGRAPH.render_startup_slice(self.db)
 
@@ -742,120 +761,31 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
 
     def test_a_retracted_edge_written_again_holds_again(self) -> None:
         old = self._claim("rule", "Старое правило", 5)
-        rule_text = f"Новое правило взамен #{old}"
-        new = self._claim("rule", rule_text, 1)
-        MEMGRAPH._record_provenance(self.db, new, actor="owner", verbatim_text=rule_text,
-                                    verification_level="verified", verified_at=self.now)
+        new = self._claim("rule", "Новое правило взамен старого", 1)
+        MEMGRAPH._record_provenance(self.db, new, actor="owner", verbatim_text="Новое правило")
         edge = ("--source", str(new), "--relation", "supersedes", "--target", str(old))
-        log_dir = tempfile.TemporaryDirectory()
-        self.addCleanup(log_dir.cleanup)
-        log_file = Path(log_dir.name) / "owner-session.jsonl"
-        ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now + 60))
-        sup_text = f"Замени правило #{old}: новое правило взамен #{old}"
-        ret_text = f"Восстанови правило #{old}, замена была ошибочной."
-        sup_text2 = f"Повторно замени правило #{old} новым правилом."
-        log_file.write_text(
-            json.dumps({
-                "type": "USER_INPUT",
-                "source": "USER_EXPLICIT",
-                "created_at": ts_iso,
-                "content": f"<USER_REQUEST>\n{sup_text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nLocal time\n</ADDITIONAL_METADATA>",
-            }, ensure_ascii=False)
-            + "\n"
-            + json.dumps({
-                "type": "USER_INPUT",
-                "source": "USER_EXPLICIT",
-                "created_at": ts_iso,
-                "content": f"<USER_REQUEST>\n{ret_text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nLocal time\n</ADDITIONAL_METADATA>",
-            }, ensure_ascii=False)
-            + "\n"
-            + json.dumps({
-                "type": "USER_INPUT",
-                "source": "USER_EXPLICIT",
-                "created_at": ts_iso,
-                "content": f"<USER_REQUEST>\n{sup_text2}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nLocal time\n</ADDITIONAL_METADATA>",
-            }, ensure_ascii=False)
-            + "\n",
-            encoding="utf-8",
-        )
-        log_file.write_text(json.dumps({"type":"session_meta", "payload":{"cwd":str(self.repo)}}) + "\n" + log_file.read_text())
-        p_roots = mock.patch.object(MEMGRAPH, "_trusted_transcript", side_effect=lambda path: path.parent == Path(log_dir.name).resolve())
-        p_roots.start()
-        self.addCleanup(p_roots.stop)
+        owner = ("--actor", "owner", "--reason", "owner replaces the rule",
+                 "--verbatim", "замени правило", "--source-session", "s-1")
 
-        # Agent cannot link supersedes onto an owner rule
-        _, code_wr = self._run_cli_expect_exit("write-relation", *edge)
-        self.assertEqual(code_wr, 3)
-        # Bare --verify-session-log shortcut on write-relation is rejected (requires scoped approval!)
-        _, code_bare = self._run_cli_expect_exit(
-            "write-relation", *edge, "--actor", "owner", "--reason", "bare log",
-            "--verify-session-log", str(log_file), "--auth-verbatim", sup_text,
-        )
-        self.assertEqual(code_bare, 3)
-
-        # Targeted verified approval authorizes write-relation
-        app_sup = self._run_cli(
-            "create-approval", "--actor", "owner", "--action", "supersede_directive",
-            "--question", sup_text, "--answer", sup_text,
-            "--decision-json", json.dumps({"kind": "replace", "project": self.repo.name, "target_id": old}),
-            "--params", json.dumps({"target_id": old}),
-            "--verify-session-log", str(log_file),
-        )
-        self._run_cli(
-            "write-relation", *edge, "--actor", "owner",
-            "--reason", "newer owner rule replaces old",
-            "--approval-id", str(app_sup["approval_id"]),
-        )
-        # Agent retraction of a supersedes edge on an owner rule must be rejected.
+        # An agent may neither add nor retract an edge onto an owner rule.
+        _, code = self._run_cli_expect_exit("write-relation", *edge)
+        self.assertEqual(code, 3)
+        _, code = self._run_cli_expect_exit("write-relation", *edge, "--actor", "owner", "--reason", "r")
+        self.assertEqual(code, 2)  # no quote
+        self._run_cli("write-relation", *edge, *owner)
         err, code = self._run_cli_expect_exit("retract-relation", *edge)
         self.assertEqual(code, 3)
         self.assertIn("authority violation", err["error"])
-        # Owner-authorized retraction requires targeted verified approval.
-        app_ret = self._run_cli(
-            "create-approval", "--actor", "owner", "--action", "retract_relation",
-            "--question", ret_text, "--answer", ret_text,
-            "--decision-json", json.dumps({"kind": "restore", "project": self.repo.name, "target_id": old}),
-            "--params", json.dumps({"target_id": old}),
-            "--verify-session-log", str(log_file),
-        )
-        self.assertEqual(
-            self._run_cli(
-                "retract-relation",
-                *edge,
-                "--actor", "owner",
-                "--reason", "mistaken supersede edge",
-                "--approval-id", str(app_ret["approval_id"]),
-            )["retracted"],
-            1,
-        )
+        self.assertEqual(self._run_cli("retract-relation", *edge, *owner)["retracted"], 1)
         self.assertIn("Старое правило", MEMGRAPH.render_startup_slice(self.db))
 
-        app_sup2 = self._run_cli(
-            "create-approval", "--actor", "owner", "--action", "supersede_directive",
-            "--question", sup_text2, "--answer", sup_text2,
-            "--decision-json", json.dumps({"kind": "replace", "project": self.repo.name, "target_id": old}),
-            "--params", json.dumps({"target_id": old}),
-            "--verify-session-log", str(log_file),
-        )
-        self._run_cli(
-            "write-relation", *edge, "--actor", "owner",
-            "--reason", "newer owner rule replaces old again",
-            "--approval-id", str(app_sup2["approval_id"]),
-        )
-
+        self._run_cli("write-relation", *edge, *owner)
         self.assertNotIn("Старое правило", MEMGRAPH.render_startup_slice(self.db))
         self.assertEqual(self.db.execute("SELECT status, retracted_at FROM relations").fetchall(),
                          [("active", None)])
-        # Older/self record cannot supersede itself (rejected by authority freshness check)
-        _, self_code = self._run_cli_expect_exit(
-            "write-relation",
-            "--source", str(old),
-            "--relation", "supersedes",
-            "--target", str(old),
-            "--actor", "owner",
-            "--reason", "invalid self supersede",
-        )
-        self.assertEqual(self_code, 3)
+        _, code = self._run_cli_expect_exit(
+            "write-relation", "--source", str(old), "--relation", "supersedes", "--target", str(old), *owner)
+        self.assertEqual(code, 3)
 
     def test_every_reader_hides_a_policy_replaced_through_an_edge(self) -> None:
         ids = []
@@ -875,7 +805,7 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
                 " VALUES (?,?,?,'',1,?)", (self._object("view", name, self.now), name, name, query))
         MEMGRAPH.add_relation(self.db, self._decision("новое"), "supersedes",
                               self._decision("заменённое", "superseded"))
-        MEMGRAPH.add_relation(self.db, ids[1], "supersedes", ids[0], allow_owner_override=True)
+        self._edge(ids[1], "supersedes", ids[0])
 
         hits = self._run_cli("policy", "запись")["hits"]
         self.assertEqual([(h["object_id"], h["status"], h.get("invalidated_by")) for h in hits],
@@ -906,6 +836,8 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
             "--source-file", "owner:2026-12-27",
             "--text", "запись",
             "--actor", "owner",
+            "--verbatim", "запись",
+            "--source-session", "s-1",
             "--permanence-reason", "постоянное правило владельца",
         )
         with mock.patch.object(MEMGRAPH, "call_embed", return_value=[0.0]):
@@ -914,26 +846,10 @@ class SliceAndPruneTests(EndToEndLifecycleTests):
                 "write-policy", "--name", "этапы", "--retires", "1",
                 "--retirement-reason", "неверный id", *text,
             )
-            answer = f"Замени правило #{old}."
-            with tempfile.TemporaryDirectory() as temp:
-                log = Path(temp) / "owner.jsonl"
-                log.write_text(json.dumps({"type":"USER_INPUT", "source":"USER_EXPLICIT", "cwd":str(self.repo),
-                    "created_at":time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now + 60)),
-                    "content":answer}), encoding="utf-8")
-                with mock.patch.object(MEMGRAPH, "_trusted_transcript", side_effect=lambda path: path == log.resolve()):
-                    app = self._run_cli(
-                        "create-approval", "--actor", "owner", "--action", "retire_policy",
-                        "--question", answer, "--answer", answer,
-                        "--decision-json", json.dumps({"project":self.repo.name, "kind":"replace", "target_id":old}),
-                        "--params", json.dumps({"target_id":old}), "--verify-session-log", str(log))
-                    with log.open("a", encoding="utf-8") as stream:
-                        stream.write("\n" + json.dumps({"type":"USER_INPUT", "source":"USER_EXPLICIT",
-                            "cwd":str(self.repo), "content":"запись"}) + "\n")
-                    new = self._run_cli(
-                        "write-policy", "--name", "этапы", "--retires", str(old),
-                        "--approval-id", str(app["approval_id"]), "--verify-session-log", str(log),
-                        "--retirement-reason", "владелец заменил правило", *text,
-                    )
+            new = self._run_cli(
+                "write-policy", "--name", "этапы", "--retires", str(old),
+                "--retirement-reason", "владелец заменил правило", *text,
+            )
         self.assertEqual(new["retired"], "каждый шаг")
         self.assertEqual([(h["policy_name"], h["status"]) for h in self._run_cli("policy", "запись")["hits"]],
                          [("этапы", "active"), ("каждый шаг", "superseded")])

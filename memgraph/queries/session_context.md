@@ -4,21 +4,27 @@ Startup digest. Always the first memgraph action in a fresh session — either i
 
 ## Why it is small
 
-Claude Code replaces hook output above 10,000 characters with a 2,000-character preview; Codex cuts it near 2,500 tokens. The digest is capped at 6,000 characters (`SLICE_MAX_CHARS`) so every agent receives it whole. Each section has its own budget and prints how many records did not fit and the command that shows them.
+Codex cuts the middle out of hook output above about 10,000 bytes (its 2,500-token limit counts bytes/4), Gemini (Antigravity) cuts command output from about 10.3 KB, and Claude Code replaces hook output above 10,000 characters with a preview. The digest is capped at 9,000 UTF-8 bytes (`SLICE_MAX_BYTES`) so it arrives whole in all three. Each section has its own byte budget and prints how many records did not fit and the command that shows them; empty sections are omitted.
 
 ## What it projects, in this order
 
-1. **ACTIVE HOLDS — STOP / RESTRICTIONS**: active rows in `holds` (always first, never hidden behind lower-priority sections).
-2. **Standing rules and owner orders**: active/locked `policies` and active `claim` rows of type `rule`, newest first, plus the mandatory footer pointing to `memgraph/memgraph directives --page 1`.
-3. **Open operational orders**: `tasks` in `open`, `in_progress`, or `blocked` status (with `items_done`/`items_total` progress when tracked). Completed and cancelled orders leave this list immediately on `close-order`.
-4. **Active one-off approvals**: `approvals` in `available`, `reserved`, or `unknown` status (flagging `unknown` as requiring verification before retry).
-5. **Recent decisions**, then proposed ones (clearly separated as agent/megaorchestrator decisions).
-6. **Active risks** of the last 14 days.
-7. **Unfinished work**: open tranches, WFs, runs.
-8. **Next steps**, two newest: the `next_action` of the last event of each unfinished task (without a task, of its run or tranche); of finished work only of the very last event in the DB, up to 14 days old.
-9. **Next WF number**; a `Maintenance:` line when a prune is due or the DB file is over 80 MiB.
+In an ai-manager hub, a header line reminds the lead to read `ai-manager/skills/manager/MANAGER-CORE.md` in full; it appears only when that file contains the line «Конец MANAGER-CORE.md.» (the bare ai-manager template does not).
 
-Replaced, retired, closed, and expired records are left out. `--format json` returns the complete dump (including `active_holds`, `open_orders`, `active_approvals`, and both generated views rendered on the fly); `--only <block>,<block>` prints only the named blocks of it. Pure read-only SQL: `session-context` never modifies or auto-migrates the database (run `memgraph migrate` explicitly to add governance tables to an older DB).
+1. **Active holds** — always first.
+2. **Standing rules and owner orders**: active/locked `policies` and active `claim(rule)`, newest first, titles only, with a pointer to `memgraph/memgraph directives --page 1` for the full text.
+3. **Open operational orders**: `inbox`, `open`, `in_progress`, `blocked` (with `items_done`/`items_total`).
+4. **Last manager snapshot** (only when one exists): the newest `memgraph/memgraph snapshot` record with its reason and point 7 «С чего начать», plus a reminder of when to write a new one.
+5. **Open one-off approvals**.
+6. **Active projects**.
+7. **Live sessions** (`active`, `idle`).
+8. **Last 10 lessons and gotchas**, with triggers.
+9. **Decisions**: recent, then proposed (agent/megaorchestrator).
+10. **Risks** of the last 14 days.
+11. **Unfinished work**: open tranches, WFs, runs.
+12. **Next steps** recorded on unfinished work.
+13. **Next WF number**; a `Maintenance:` line when a prune is due or the DB file is large.
+
+Replaced, retired, closed, and expired records are left out. `--format json` returns the complete dump (including `active_projects`, `active_sessions`, `lessons`, `last_snapshot`; `[]` when a table is absent, `last_snapshot` is `null` when there is no snapshot); `--only <block>,<block>` prints only the named blocks. The command never modifies or migrates the database.
 
 ## When to re-run
 

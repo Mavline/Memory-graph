@@ -13,7 +13,7 @@ Wraps atomic inserts into four tables: `objects`, `decisions`, `index_docs`, `me
 - `--status` — `proposed`, `active` (default), `superseded`, `invalidated`, `rejected`, `archived`.
 - `--valid-from`, `--valid-until` — epoch seconds. Defaults: `now`, `NULL`.
 - `--evidence-chunk <object_id>` — pointer to a `chunks.object_id` supplying the textual provenance.
-- `--relates-to <object_id> [--relation <rel>]` — optional typed edge into `relations`. Default relation is `relates_to`. **Authority rule**: a decision can NEVER `supersedes` or `invalidates` a `policy`, `claim(rule)`, or `actor='owner'` record (enforced by the engine with exit code 3).
+- `--relates-to <object_id> [--relation <rel>]` — optional typed edge into `relations`. Default relation is `relates_to`. **Authority rule**: a decision can NEVER `supersedes` or `invalidates` a `policy`, `claim(rule)`, or `actor='owner'` record (exit code 3).
 - `--actor` — `agent` (default) or `megaorchestrator` (never `owner`).
 - `--source-session`, `--source-ref`, `--scope`, `--order-id <task_object_id>`, `--durable` — provenance and scope metadata stored in `record_provenance`.
 - `--tags` — comma-separated string stored in `index_docs.tags`.

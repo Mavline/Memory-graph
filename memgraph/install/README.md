@@ -97,8 +97,9 @@ memory is a healthy state.
 
 Shared rule for every agent:
 
-    Follow Project startup in SKILL.md once per event; do not duplicate a
-    global hook. Use the wrapper for all reads and writes. Never call
+    Follow Project startup in SKILL.md. Use one digest per event, with a
+    manual call only if no complete current digest arrived. Read all directives
+    in one snapshot. Use the wrapper for all reads and writes. Never call
     scripts/*.py directly.
 
 For Claude, put the hook in the PROJECT's `.claude/settings.json` — NOT the
@@ -141,7 +142,7 @@ Infrastructure verification — works with an empty memory and no documents.
 macOS / Linux (run from the project root):
 
     memgraph/memgraph session-context                        # pure SQL, no key
-    memgraph/memgraph directives --page 1 --byte-limit 64000 # continue with the same limit
+    memgraph/memgraph directives --page 1                    # continue to end of directives
     memgraph/memgraph recall "<any phrase>"                  # needs key; must report "vector_leg": true
 
 Zero recall hits on an empty memory is the healthy result, not a failure. Do

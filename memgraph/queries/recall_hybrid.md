@@ -17,6 +17,10 @@ score(object_id) = Σ  1 / (60 + rank_i)
 
 Summed across both legs where the object appears. `60` is the classical RRF constant. Objects present in both legs dominate single-leg hits.
 
+## Visibility
+
+Replaced, retired, rejected, archived, and expired records are hidden (`--include-invalidated` shows them). `done` and `cancelled` orders stay and show their status. `--archived` is a keyword search over records `prune` moved out of the index, without an API call.
+
 ## Returned columns
 
 `object_id`, `object_type`, `title`, `summary` (the full original text for a

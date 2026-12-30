@@ -1,70 +1,74 @@
 # memgraph portable memory skill
 
-Read/write interface to the repo-local memory graph stored in `.agent/memory.db` (SQLite + sqlite-vec FLOAT[512] + FTS5). Pairs with the v2.1 memory migration.
+Read/write interface to the repo-local memory graph stored in `.agent/memory.db` (SQLite + `sqlite-vec` `FLOAT[512]` + FTS5, schema v4 / governance v6).
 
 ## Layout
 
 ```
-SKILL.md                      — primary skill prompt loaded by Claude/Codex.
-README.md                     — this file (you're here).
+SKILL.md                        — primary skill prompt.
+README.md                       — this overview.
 scripts/
-  memgraph.py                 — internal engine used by the wrappers.
-  embed.py                    — stdin text → 512-dim JSON vector (OpenAI).
-  recall_hybrid.sql           — RRF over FTS5 + sqlite-vec.
-  next_wf_id.sql              — next WF-<N> sequence.
-  next_run_id.sql             — next run-<NNN>_<date> sequence.
-  active_policies.sql         — active/locked policies.
-  active_decisions.sql        — active architecture decisions.
-  known_gotchas.sql           — gotcha/risk/observation/constraint claims.
-  open_runs.sql               — open runs with their unfinished WFs.
-  entity_by_name.sql          — entity lookup by canonical_name or alias.
-  wf_timeline.sql             — orchestration_events scoped by run/wf.
+  memgraph.py                   — internal engine invoked by wrappers.
+  embed.py                      — stdin text -> 512-dim JSON vector (OpenAI).
+  bootstrap.py                  — initializes an empty .agent/memory.db.
+  recall_hybrid.sql             — RRF over FTS5 + sqlite-vec.
+  next_wf_id.sql                — next WF-<N> sequence.
+  next_run_id.sql               — next run-<NNN>_<date> sequence.
+  active_policies.sql           — active/locked policies.
+  active_decisions.sql          — active architecture decisions.
+  known_gotchas.sql             — gotcha/risk/observation/constraint claims.
+  open_runs.sql                 — open runs with their unfinished WFs.
+  entity_by_name.sql            — entity lookup by canonical_name or alias.
+  wf_timeline.sql               — orchestration_events scoped by run/wf.
 queries/
-  session_context.md          — what session_context projects, when to re-run.
-  recall_hybrid.md            — RRF parameters, cost, type filter.
-  next_wf_id.md               — invariants around WF numbering.
-  insert_decision.md          — write-decision transactional contract.
-  insert_claim.md             — write-claim contract; when to pick which claim_type.
-  insert_workflow_task.md     — open-wf contract.
-  update_workflow_status.md   — wf-status contract + status→event mapping.
-  insert_review_gate.md       — write-review contract.
-  insert_run.md               — open-run / close-run.
-  insert_policy.md            — write-policy with --retires.
-  insert_entity.md            — write-entity / alias-entity.
-  insert_relation.md          — write-relation (typed edges).
+  session_context.md            — session-context blocks and refresh rules.
+  recall_hybrid.md              — RRF parameters, cost, type filter.
+  next_wf_id.md                 — invariants around WF numbering.
+  insert_decision.md            — write-decision transactional contract.
+  insert_claim.md               — write-claim contract and claim_type guide.
+  insert_workflow_task.md       — open-wf contract.
+  update_workflow_status.md     — wf-status contract + status->event mapping.
+  insert_review_gate.md         — write-review contract.
+  insert_run.md                 — open-run / close-run.
+  insert_policy.md              — write-policy with --retires.
+  insert_entity.md              — write-entity / alias-entity.
+  insert_relation.md            — write-relation (typed edges).
 references/
-  schema.md                   — compact DDL cheat-sheet for all writer-surface tables.
-  object_types.md             — what each object_type means.
-  triggers.md                 — decision tree: recall? write?
-  cost.md                     — per-op cost + daily budget example.
+  schema.md                     — schema v4 / governance v6 cheat-sheet.
+  object_types.md               — object_type and governance table guide.
+  triggers.md                   — decision tree: recall? write?
+  cost.md                       — per-op cost + daily budget example.
 install/
-  README.md                   — install + agent startup integration setup.
-  settings.snippet.json       — Claude SessionStart hook snippet for macOS/Linux.
-  settings.snippet.windows.json — Claude SessionStart hook snippet for Windows.
+  README.md                     — install + agent startup integration setup.
+  settings.snippet.json         — startup hook snippet for macOS/Linux.
+  settings.snippet.windows.json — startup hook snippet for Windows.
 ```
 
 ## Quick entry points
 
-- To stand up an empty memory in a new project: `venv/bin/python scripts/bootstrap.py --target <repo>` (creates only the empty store with core + governance schema; no documents required, nothing indexed, no test records).
-- To upgrade an existing v1/v2 project DB without touching existing tables or data: `memgraph/memgraph migrate --dry-run`, then `memgraph/memgraph migrate` (explicit and idempotent; read-only commands never auto-migrate).
-- On session start run `memgraph/memgraph session-context` (macOS/Linux) or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context` (Windows) — shows active `holds` first, then directives, open operational orders, approvals, decisions, and unfinished work — followed by `directives --page 1` through `end of directives`.
-- To record owner input by category: `record-order`, `write-policy` (standing owner rule only), `open-order` / `order-status` / `close-order` (operational orders), `set-hold` / `check-hold` / `lift-hold` (offline temporary stops), `create-approval` / `reserve-approval` / `resolve-approval` (transactional one-off consents), `verify-origin`, `reclassify-record`.
-- The model classifies the meaning of natural-language owner input. The engine preserves its source and enforces only provenance, supplied fields, holds, parameters, and one-time execution.
-- Before any non-trivial task: `memgraph/memgraph recall "<query>"`.
-- To write durable agent knowledge (real events only): `memgraph/memgraph write-decision | write-claim | write-entity | write-relation` (engine blocks non-owner records from superseding/invalidating owner directives).
-- After committing a created/updated/moved/deleted managed document: `memgraph/memgraph ingest-docs`, then `memgraph/memgraph verify-doc-index`, then commit the updated `.agent/memory.db` (document index lifecycle; requires Git and a clean managed corpus).
-- To adopt an existing repo that already has documents: one-time backfill — full `ingest-docs`, `verify-doc-index` (N of N), a semantic-recall spot check, and a rerun of `ingest-docs` to prove idempotency.
-- To keep search current and the file small: `memgraph/memgraph prune --list FILE`, read every line, `prune --apply FILE`, `prune --pairs`; old records stay readable through `show` and `recall --archived`, and `prune --restore <id>` returns one to search.
-- To run the orchestration loop: `memgraph/memgraph next-wf`, `memgraph/memgraph open-wf`, `memgraph/memgraph wf-status`, `memgraph/memgraph write-review`, `memgraph/memgraph open-run`, `memgraph/memgraph close-run`.
+- Stand up an empty store in a new project: `memgraph/venv/bin/python memgraph/scripts/bootstrap.py --target <repo>` (schema + FTS5 + sqlite-vec; no documents or test records).
+- Upgrade an existing DB: `memgraph/memgraph migrate --dry-run`, then `memgraph/memgraph migrate [--backup DIR]` (explicit and idempotent; read-only commands never auto-migrate), and `reindex-orders` if it reports orders missing from search.
+- Session start: `memgraph/memgraph session-context` (macOS/Linux) or `powershell.exe -NoProfile -ExecutionPolicy Bypass -File memgraph/memgraph.ps1 session-context` (Windows) — shows active `holds` first, then directives, open orders, open approvals, active projects, live sessions, lessons, decisions, risks, and unfinished work — followed by `memgraph/memgraph directives --page 1` through `end of directives`.
+- Owner directives & governance:
+  - Standing rules: `write-policy --actor owner` or `write-claim --type rule --actor owner`.
+  - Operational orders: `open-order`, `order-status`, `close-order --status done|cancelled` (closed orders stay in `recall`), `reindex-orders`.
+  - Temporary holds: `set-hold`, `check-hold` (exits `10` when blocked), `list-holds`, `lift-hold`.
+  - One-off approvals: `create-approval`, `use-approval` (atomic `open -> used`), `cancel-approval`, `list-approvals`.
+  - Live tracking: `session-upsert`, `session-list`, `project-upsert`, `project-list`.
+- Before any non-trivial task: `memgraph/memgraph recall "<query>"` (use `show <id>` when `truncated` or `summary_only`; `recall --archived` searches pruned records without an API call).
+- Durable agent knowledge: `write-decision`, `write-claim` (including `--type lesson --trigger "..." --statement "..."`, which never ages out), `write-entity`, `alias-entity`, `write-relation` (engine blocks non-owner records from superseding/invalidating `owner` records).
+- Document index lifecycle (after committing doc changes): `memgraph/memgraph ingest-docs`, `memgraph/memgraph verify-doc-index`, then commit `.agent/memory.db`.
+- Maintenance: `memgraph/memgraph prune --list FILE`, review every line (`keep `), `prune --apply FILE`, `prune --pairs` (`prune --restore <id>` restores archived claims/events/reviews).
+- Orchestration loop: `next-wf`, `open-wf`, `wf-status`, `write-review`, `next-run`, `open-run`, `close-run`, `open-tranche`, `update-tranche`, `close-tranche`, `current-tranches`.
 
 ## Hard invariants
 
-- Four-table atomicity: every write touches `objects + <structured table> + index_docs + memory_vec + embedding_meta` in a single transaction.
-- Embedding model is pinned to `text-embedding-3-small` with `dimensions=512`. Matches `meta.embedding_model` and `meta.embedding_dimensions`.
-- `memory_vec.rowid = objects.id`. Never insert into `memory_vec` without a matching `objects` row first.
-- `index_docs.embedding_text_hash = sha256(embedding_text)`. The migration's verify phase checks hash integrity.
-- Raw layer (`chunks`, `sources`, `migration_log`, `extraction_cache`) is owned by its pipelines: the `ingest-docs` command owns `sources`/`chunks`, the migration pipeline owns `migration_log`/`extraction_cache`. Hand-written SQL into the raw layer is forbidden; there is no manual write path.
+- Four-table atomicity: every indexed write updates `objects + <structured table> + index_docs + memory_vec + embedding_meta` transactionally.
+- Embedding model is pinned to `text-embedding-3-small` with `dimensions=512` (matches `meta.embedding_model` and `meta.embedding_dimensions`).
+- `memory_vec.rowid = objects.id`. Never insert into `memory_vec` without a matching `objects` row.
+- `index_docs.embedding_text_hash = sha256(embedding_text)`.
+- Raw/migration tables (`chunks`, `sources`, `migration_log`, `extraction_cache`) are owned by `ingest-docs` and `migrate`; manual SQL writes are forbidden.
 
 ## See also
 
-Start with `SKILL.md`. Drill into `queries/*.md` for any specific command. Use `references/schema.md` as the constant-reference cheat-sheet when composing ad-hoc SQL beyond the shipped templates.
+Start with `SKILL.md`, inspect `queries/*.md` for command templates, and use `references/schema.md` for table/column details.

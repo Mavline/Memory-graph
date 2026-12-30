@@ -226,7 +226,7 @@ markdown/json файлов, никаких параллельных «памят
   фактов — только записи с явным `--scope step_log` (30 и 90 дней
   соответственно). Для статуса учитывается автор; старые claims без provenance
   защищены. По возрасту никогда не уходят решения, правила, риски, ловушки,
-  требования, ограничения, события, вердикты и спецификации незаконченной
+  уроки, требования, ограничения, события, вердикты и спецификации незаконченной
   работы, всё, на что есть действующая ссылка, и любое упоминание владельца.
   Отбор не разбирает фразы; агент сам читает кандидатов и обязательно оставляет
   `keep` для любого упоминания владельца. `memgraph prune --list ФАЙЛ`
@@ -310,6 +310,15 @@ verdict, blocker, handoff или итог шага, он пишет это в `.
 ```markdown
 # Agent Operating Instructions
 
+Оглавление:
+- Authority and startup
+- Source Hierarchy · Memory
+- Documents · No Guessing
+- Role Cycle · Role Boundaries
+- Memgraph Output Hygiene · Finish The Loop
+- Git · Runtime And Infrastructure
+- Review Standard
+
 Применяй глобальную инструкцию своей среды (`~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md` или `~/.gemini/GEMINI.md`). Если она недоступна, примени `Project startup` в `memgraph/SKILL.md`.
 
 CLAUDE_POINTER_RULE: `CLAUDE.md` is not a duplicate runtime prompt. It must
@@ -388,28 +397,35 @@ control docs, role files, or the task spec, which is only the initial frozen pla
 record: which future session breaks without it? Separate records strictly by
 category and lifetime:
 
-- **standing owner rules** (`policies` or `claim --type rule --actor owner`, via
-  `record-order --actor owner --category standing_rule` or `write-policy`):
-  verbatim, dated, with explicit `--actor owner`, `--permanence-reason`, and
-  source (never auto-assigned to owner). Mixed owner messages preserve the full
-  intact original in `owner_utterances` (`record-order --actor owner --category mixed`);
+- **standing owner rules** (`policies` or `claim --type rule`, via
+  `write-policy --actor owner` or `write-claim --type rule --actor owner`):
+  verbatim, dated, with explicit `--actor owner`, `--permanence-reason`,
+  `--verbatim` and `--source-session` (never auto-assigned to owner);
 - **operational orders** (`tasks`, via `open-order` / `order-status` /
-  `close-order`): tactical owner instructions recorded for execution, linked M:N
-  to `workflow_tasks` when needed, never shrinking `items_total` and never
-  silently dropping remaining items (closing a `WF` does not auto-close
-  unfinished orders); confirmed close drops search projections, archives linked
-  non-durable agent decisions, and stays auditable via `show` and `recall --archived`;
-- **temporary holds and stops** (`holds`, via `set-hold` / `promote-legacy-hold` /
-  `check-hold` / `lift-hold`): offline SQL, surfaced first in `session-context`,
-  fail-closed in scripts (including unmigrated DBs), lifted only with explicit
-  `--actor owner` and verifiable newer owner release;
+  `close-order`): tactical owner instructions recorded for execution, never
+  shrinking `items_total` and never silently dropping remaining items (closing a
+  `WF` does not auto-close unfinished orders); confirmed close archives linked
+  non-durable agent decisions, and the `done` or `cancelled` order stays in
+  `recall` with its status and outcome;
+- **temporary holds and stops** (`holds`, via `set-hold` / `check-hold` /
+  `list-holds` / `lift-hold`): offline SQL, surfaced first in `session-context`,
+  fail-closed in scripts (including unmigrated DBs), lifted only as a whole; an
+  owner hold only by the owner, with `--actor owner` and a verbatim newer owner
+  release;
 - **one-off approvals** (`approvals`, via `create-approval --actor owner` /
-  `reserve-approval` / `resolve-approval`): unique per origin, single-center
-  atomic reservation checking project, operation, holds, amount, and essential
-  parameters so concurrent sessions cannot reuse a single consent;
+  `use-approval` / `cancel-approval` / `list-approvals`): `open` -> `used` or
+  `cancelled`; `use-approval` runs before the action, one atomic transition
+  checking project, operation, holds, expiry, parameters and amount, so
+  concurrent sessions cannot reuse a single consent;
 - **agent decisions** (`write-decision --actor agent|megaorchestrator`): kept
   strictly separate from owner words, never acquiring owner authority and never
   allowed to supersede, invalidate, or restore owner directives;
+- every record or change with `--actor owner` carries the literal quote
+  (`--verbatim`) and `--source-session`;
+- **lessons and traps** (`write-claim --type lesson|gotcha --trigger "<when to
+  recall>"`): the startup slice shows the last 10;
+- **live sessions and projects** (`session-upsert` / `session-list`,
+  `project-upsert` / `project-list`) and the manager `snapshot` of a hub;
 - a verified finding that changes what is done next, a trap (`--type gotcha|risk`),
   a source conflict, a blocker with its exact unblocking condition;
 - run open/resume/close, every `wf-status` transition, and a handoff with the next
@@ -569,7 +585,7 @@ Before claiming completion rerun the required verification and report commands,
 exit codes, changed files, `[wf-code=####]`, skipped or unknown checks, and
 residual risk.
 
-<!-- END OF AGENTS.md -->
+Конец AGENTS.md (шаблон 2026-12-29).
 ```
 
 Проектные дополнения к `AGENTS.md` допускаются только когда это настоящие
@@ -641,7 +657,8 @@ failure cases; требуемые тесты и проверки; evidence, ко
 
 Правила:
 
-- применять «Единое правило подачи памяти». Сводка ограничена 6 000 символами.
+- применять «Единое правило подачи памяти». Сводка ограничена 9 000 байтами
+  UTF-8.
   Полную выгрузку `--format json` в сессию не печатать.
 - при тематическом поиске `memgraph/memgraph recall "<query>"` записи
   `policy` и `claim(rule)` возвращаются полным оригиналом, остальные записи —
@@ -657,15 +674,16 @@ failure cases; требуемые тесты и проверки; evidence, ко
 
 Категории записи (6 строго разделённых категорий):
 
-- **стратегические распоряжения владельца** (`policies`, `claim --type rule --actor owner`) — действуют на весь срок проекта до отмены более новыми действующими словами владельца, всегда попадают в `directives`; требуют явного `--actor owner` (никогда не назначается по умолчанию), `--permanence-reason`, точного совпадения применяемого текста с дословным оригиналом и при mixed-сообщении — полного оригинала в `owner_utterances` и всех частей, которые модель определила из его смысла. Для `write-policy --retires` отдельно проверяются разрешение на замену и источник нового текста. Одна отмена ввести новый текст не позволяет. Отдельная связь замены также требует подтверждённого источника правила и нового согласия, в том числе после восстановления;
-- **задачи оперативного управления** (`tasks` + `task_meta` через `open-order`, `order-status`, `close-order`) — дословные поручения «на исполнение», не раздувают `directives`, сохраняют невыполненный остаток (запрещены уменьшение `items_total`, расхождение счётчика с поштучным списком ID, явное указание невыполненного действия как выполненного и обход `--force-partial`, отмены учитываются явно в `items_cancelled`, а объективное закрытие `obsolete` требует для каждого пункта `closure_type` и проверяемого `evidence`; ожидание ответа, отсутствие ответа, повторная попытка и открытая вакансия не являются закрытием); после подтверждённого закрытия уходят из активного поиска, автоматически архивируют связанные временные решения агента и остаются доступны в `show` и `recall --archived` (а повторное открытие очищает `closed_at` и восстанавливает `index_docs`);
-- **временные ограничения и остановки** (`holds` через `set-hold`, `promote-legacy-hold`, `check-hold`, `lift-hold`) — работают полностью локально без интернета и OpenAI API, выводятся **первым блоком** `session-context`, проверяют переданную моделью область операций и отказывают в безопасную сторону (`exit 10`, в том числе на немигрированной базе); снятие запрета на любую из девяти операций само по себе не разрешает эту операцию. Модель передаёт проект, адресата и полный набор ограничений; механизм сохраняет их и проверяет при исполнении. Legacy-аудит охватывает все активные записи без отбора по словам, а `--confirm-no-missing-holds` подтверждает эту проверку. Снятие требует явного `--actor owner`, отдельного подтверждённого разового согласия (`--approval-id`) и подлинного времени реплики владельца (`owner_event_at`). Перед снятием повторно проверяются запреты в проекте и в цепочке передачи;
-- **разовые разрешения** (`approvals` через `create-approval --actor owner`, `reserve-approval`, `resolve-approval`, `reconcile-approval`) — модель передаёт полный вопрос из журнала в `--question` (для прямого поручения — полный текст поручения), исходник отдельно в `--answer` и `--decision-json` как JSON-объект с `kind`, `project` и полями фактического решения. При mixed это поле называется `decision`. Смысл и выполнимость определяет модель; журнал и исполнение проверяются раздельно, а движок проверяет источник, автора, обязательные поля, параметры, активные остановки и одноразовость. `--verify-origin` передаёт уже проверенную запись без повторного толкования. Источник, время события и одноразовость сохраняются; разрешения резервируются в едином корневом центре, а статус `unknown` и незавершённая синхронизация `reconciliation_required` запрещают повтор до сверки;
-- Для разовых разрешений проекты сверяются по фиксированному `memgraph-projects.json` в корне каждого проекта (вне kit), например `{"version":1,"projects":{"demo":{"aliases":["демо"],"actions":["send_bid"]}}}`; модель не может без разрешения переназначать проект или менять эту карту для получения прав.
-- **решения агента** (`decisions` через `write-decision --actor agent|megaorchestrator`) — хранятся отдельно от слов владельца, движок запрещает им отменять, заменять или восстанавливать распоряжения владельца (изменение или переклассификация нормы владельца также требует отдельного подтверждённого разового согласия с проверкой смысла и `owner_event_at`);
-- **знания и процессная история** (`claims`, `entities`, `events`, `workflow_tasks`, `runs`, `review_gates`, `orchestration_events`, `chunks`) — верифицированные факты, риски, gotchas, ход этапов и вердикты ревью.
+- **стратегические распоряжения владельца** (`policies`, `claim(rule)` через `write-policy --actor owner`, `write-claim --type rule --actor owner`) — действуют на весь срок проекта до отмены более новыми действующими словами владельца, всегда попадают в `directives`; требуют явного `--actor owner` (никогда не назначается по умолчанию), `--permanence-reason`, дословной цитаты `--verbatim`, содержащейся в тексте записи, и `--source-session`. Замена старой политики — `write-policy --retires` с `--retirement-reason`;
+- **задачи оперативного управления** (`tasks` + `task_meta` через `open-order`, `order-status`, `close-order`) — дословные поручения «на исполнение», не раздувают `directives`, сохраняют невыполненный остаток по счётчикам (`items_total` не уменьшается, `done` требует учёта всех пунктов, отмены учитываются в `items_cancelled`, объективно отпавшие пункты — в `items_obsolete` с причиной; отменить пункты или поручение владельца может только владелец; ожидание ответа, отсутствие ответа, повторная попытка и открытая вакансия не являются закрытием); после закрытия поручения `done` и `cancelled` остаются в `recall` со статусом и итогом, связанные временные решения агента архивируются, `order-status --status` открывает поручение заново (отменённое владельцем — только владелец);
+- **временные ограничения и остановки** (`holds` через `set-hold`, `check-hold`, `list-holds`, `lift-hold`) — работают полностью локально без интернета и OpenAI API, выводятся **первым блоком** `session-context`, проверяют названную операцию (операции произвольные, по умолчанию `all`) и отказывают в безопасную сторону (`exit 10`, в том числе на немигрированной базе). Остановка снимается только целиком; чтобы сузить, её снимают и ставят новую. Остановку владельца снимает владелец (`--actor owner`, `--verbatim`, `--source-session`);
+- **разовые разрешения** (`approvals` через `create-approval --actor owner`, `use-approval`, `cancel-approval`, `list-approvals`) — дословные вопрос `--question` и ответ `--answer`, `--action`, при необходимости параметры, предельная сумма и срок. Статусы `open` → `used` или `cancelled`; `use-approval` вызывается до действия: один атомарный переход с проверкой остановок, срока, параметров и суммы, поэтому повторно согласие не использовать;
+- **решения агента** (`decisions` через `write-decision --actor agent|megaorchestrator`) — хранятся отдельно от слов владельца, движок запрещает им отменять, заменять или восстанавливать распоряжения владельца: без `--actor owner` с дословной цитатой и сессией-источником такая правка отклоняется (`exit 3`);
+- **знания и процессная история** (`claims`, `entities`, `events`, `workflow_tasks`, `runs`, `review_gates`, `orchestration_events`, `chunks`) — верифицированные факты, риски, ход этапов и вердикты ревью; уроки и ловушки пишутся с `--trigger` («когда вспомнить»), в сводке последние 10.
 
-Для обновления существующей базы (схемы `v1`, `v2` или `governance v1`–`v4`, включая проектные таблицы вроде `candidate_records`) выполняется явная идемпотентная миграция `memgraph/memgraph migrate` до `governance v5` (с предварительным `--dry-run` и защищённым `--backup` вне репозитория, который отказывается перезаписывать существующий файл и создаёт уникальный файл для каталога); `session-context` остаётся строго read-only и базу не изменяет.
+Сверх категорий: живые сессии и проекты (`session-upsert`, `session-list`, `project-upsert`, `project-list`) и снимок менеджера `snapshot` у центра. Смысл сообщения и категорию определяет модель, передавая проект и полный набор ограничений; механизм сохраняет переданные источник и ограничения и проверяет их при исполнении. Подлинность цитаты код не проверяет: при сомнении ревьюер сверяет её с журналом сессии.
+
+Для обновления существующей базы более старой схемы выполняется явная идемпотентная миграция `memgraph/memgraph migrate` до схемы `v4` / `governance v6` (с предварительным `--dry-run` и защищённым `--backup` вне репозитория, который не перезаписывает существующий файл); `session-context` остаётся строго read-only и базу не изменяет.
 
 ### Индексация документов (`ingest-docs`) и их жизненный цикл
 
@@ -685,7 +703,8 @@ failure cases; требуемые тесты и проверки; evidence, ко
 Правила:
 
 - охват по умолчанию: `docs/**`, `AGENTS.md`, замороженные
-  `.agent/tasks/**/spec.md`; `CLAUDE.md` и `memgraph/**` не индексируются;
+  `.agent/tasks/**/spec.md`, у центра ещё
+  `ai-manager/skills/manager/MANAGER-CORE.md`; `CLAUDE.md` и `memgraph/**` не индексируются;
 - классификация источников: `AGENTS.md` получает роль `runtime_prompt`,
   `docs/evidence/` — `evidence`, `docs/knowledge/` — `thematic_doc`
   (тематические рабочие документы, полный вес авторитетности `1.0`), остальные
@@ -875,7 +894,7 @@ evidence-файлы под `.agent/tasks/**`; папки сырого вывод
    `./memgraph/` — см. «Memgraph: установка и использование»); не копировать
    движок по файлам вручную.
 5. Создать `.agent/memory.db` вызовом bootstrap скилла; он применяет
-   каноническую схему (24 базовые + 5 таблиц управления + FTS5 + sqlite-vec@512)
+   каноническую схему (24 базовые + 6 таблиц управления + FTS5 + sqlite-vec@512)
    и не трогает никакие файлы проекта:
    - macOS/Linux: `memgraph/venv/bin/python memgraph/scripts/bootstrap.py --target <repo>`
    - Windows: `memgraph\venv\Scripts\python.exe memgraph\scripts\bootstrap.py --target <repo>`

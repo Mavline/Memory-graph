@@ -9,6 +9,7 @@ Typed edges between two `objects`. Used to wire decisions → policies, claims �
 - `--relation` — one of `about`, `mentions`, `evidence_for`, `relates_to`, `parent_of`, `depends_on`, `blocks`, `solves`, `caused_by`, `supersedes`, `invalidates`, `implements`, `changes`, `documents`, `contradicts`.
 - `--evidence-chunk <object_id>` — optional; points to a `chunks.object_id` supplying textual provenance.
 - `--confidence` — float 0.0..1.0 (default 1.0).
+- `--actor` — `agent` (default), `megaorchestrator`, or `owner`; `--reason`; with `owner` also `--verbatim` and `--source-session`.
 
 ## Effect
 
@@ -20,7 +21,7 @@ The unique key is `(source_object_id, relation, target_object_id)`. Re-inserts a
 
 Self-edges are allowed only for `relates_to` and `mentions` (enforced by CHECK). For everything else, `source != target`.
 
-**Authority protection**: `write-relation` (and embedded `--relation` in `write-decision` / `write-claim`) uses ONE unified authorization check (`add_relation` + `_verify_owner_change_auth`) that rejects `supersedes` and `invalidates` edges targeting an owner-authority record (`policy`, `claim(rule)`, or `record_provenance.actor='owner'`) unless `--actor owner` and `--reason` are explicitly provided, the source is an **active, live, newer** owner `policy` or `claim(rule)`, and either `retires_policy_id` matches or externally verified targeted authorization (`--approval-id`, `--verify-session-log`, or `--verify-origin`) is supplied (bare `#id` mentions and protests/questions are rejected). Likewise, `retract-relation` on such edges requires `--actor owner`, `--reason`, and externally verified owner authorization. To reclassify a misclassified operational task out of `policies`/`claim(rule)`, use `reclassify-record` with externally verified owner authorization.
+**Authority protection**: a `supersedes` or `invalidates` edge onto an owner record (`policy`, `claim(rule)`, or `record_provenance.actor='owner'`) is written by `write-relation`, `write-decision`, or `write-claim` only with `--actor owner` and a newer live owner policy or rule as the source; otherwise exit 3. `retract-relation` on such an edge needs `--actor owner` and `--reason`.
 
 ## Common patterns
 

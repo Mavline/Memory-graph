@@ -57,4 +57,4 @@ Keep generated archives and backups out of the repository. Other machines
 and projects take the kit from GitHub. Verify and deliver each change to
 `origin/main` this turn, staging only the intended source files.
 
-<!-- END OF AGENTS.md -->
+Конец AGENTS.md (шаблон 2026-12-29).

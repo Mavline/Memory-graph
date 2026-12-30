@@ -79,6 +79,10 @@ class ThematicClassificationTests(unittest.TestCase):
             MEMGRAPH._ingest_classify_source("AGENTS.md"),
             ("runtime_prompt", "policies"),
         )
+        self.assertEqual(
+            MEMGRAPH._ingest_classify_source(MEMGRAPH.MANAGER_CORE),
+            ("runtime_prompt", "policies"),
+        )
 
     def test_thematic_doc_keeps_full_recall_authority(self) -> None:
         ranked = MEMGRAPH._rank_recall_scores(
@@ -553,6 +557,22 @@ class EndToEndLifecycleTests(unittest.TestCase):
         )
         self.assertTrue(verify["ok"])
         self.assertFalse(verify["corpus_empty"])
+
+    def test_manager_core_is_indexed_but_other_ai_manager_files_are_not(self) -> None:
+        _git(self.repo, "init", "-q")
+        self._write("AGENTS.md", "# Agents\n\nRules body.\n")
+        self._write(MEMGRAPH.MANAGER_CORE, "# Менеджер\n\nПравила менеджера.\n")
+        self._write("ai-manager/skills/manager/SKILL.md", "# Скилл\n\nТекст образца.\n")
+        self._commit_all()
+
+        ingest = self._run_cli("ingest-docs")
+        verify = self._run_cli("verify-doc-index")
+
+        self.assertTrue(ingest["ok"])
+        sources = self._sources()
+        self.assertEqual(sources[MEMGRAPH.MANAGER_CORE], ("runtime_prompt", "policies"))
+        self.assertNotIn("ai-manager/skills/manager/SKILL.md", sources)
+        self.assertTrue(verify["ok"])
 
     def test_unchanged_file_is_reclassified_without_reembedding(self) -> None:
         _git(self.repo, "init", "-q")

@@ -96,7 +96,14 @@ class DirectivesAndRecallTests(EndToEndLifecycleTests):
         )
         return oid
 
+    def _edge(self, source: int, relation: str, target: int) -> None:
+        """An edge as it lies in the DB, without the authority checks."""
+        self.db.execute(
+            "INSERT INTO relations(source_object_id, relation, target_object_id, status, created_at)"
+            " VALUES (?,?,?,'active',?)", (source, relation, target, self.now))
+
     def test_directives_empty_db_and_bounds_errors(self) -> None:
+        self.assertEqual(MEMGRAPH.DIRECTIVES_DEFAULT_BYTE_LIMIT, 64000)
         text = self._run_cli_text("directives")
         self.assertLessEqual(len(text.encode("utf-8")), 8000)
         self.assertIn("page 1 of 1 | records 0..0 of 0 | ids: none", text)
@@ -158,11 +165,11 @@ class DirectivesAndRecallTests(EndToEndLifecycleTests):
         # Excluded records: superseded, invalidated, expired, retired, ordinary decision, non-rule claim
         excluded: List[int] = []
         sup_pol = self._policy("superseded-pol", "Заменённая политика", age_days=20)
-        MEMGRAPH.add_relation(self.db, next(iter(live_texts)), "supersedes", sup_pol, allow_owner_override=True)
+        self._edge(next(iter(live_texts)), "supersedes", sup_pol)
         excluded.append(sup_pol)
         excluded.append(self._policy("retired-pol", "Закрытая политика", status="retired", age_days=20))
         inv_rule = self._rule("Отменённое правило", age_days=20)
-        MEMGRAPH.add_relation(self.db, next(iter(live_texts)), "invalidates", inv_rule, allow_owner_override=True)
+        self._edge(next(iter(live_texts)), "invalidates", inv_rule)
         excluded.append(inv_rule)
         excluded.append(self._rule("Просроченное правило", age_days=5, valid_until=self.now - 10))
         excluded.append(self._rule("Обычный факт, не правило", claim_type="fact", age_days=1))
@@ -190,7 +197,7 @@ class DirectivesAndRecallTests(EndToEndLifecycleTests):
         # Verify read-only: DB dump unchanged before and after directives
         before_dump = "\n".join(self.db.iterdump())
 
-        first_json = self._run_cli("directives", "--format", "json")
+        first_json = self._run_cli("directives", "--byte-limit", "8000", "--format", "json")
         total_pages = first_json["total_pages"]
         snapshot = first_json["snapshot"]
         self.assertGreater(total_pages, 1)
@@ -199,7 +206,7 @@ class DirectivesAndRecallTests(EndToEndLifecycleTests):
         seen_ids: List[int] = []
         all_text_pages: List[str] = []
         for page in range(1, total_pages + 1):
-            page_text = self._run_cli_text("directives", "--page", str(page))
+            page_text = self._run_cli_text("directives", "--byte-limit", "8000", "--page", str(page))
             self.assertLessEqual(
                 len(page_text.encode("utf-8")),
                 8000,
@@ -213,7 +220,7 @@ class DirectivesAndRecallTests(EndToEndLifecycleTests):
                 self.assertIn(f"=== end of directives: {len(live_texts)} directives delivered", page_text)
             all_text_pages.append(page_text)
 
-            page_json = self._run_cli("directives", "--page", str(page), "--format", "json")
+            page_json = self._run_cli("directives", "--byte-limit", "8000", "--page", str(page), "--format", "json")
             self.assertEqual(page_json["snapshot"], snapshot)
             self.assertEqual(page_json["has_next"], page < total_pages)
             seen_ids.extend(page_json["ids"])
@@ -227,9 +234,9 @@ class DirectivesAndRecallTests(EndToEndLifecycleTests):
         for oid in excluded:
             self.assertNotIn(f"#{oid} ", combined)
 
-        # Verify startup slice always includes the directives footer and fits SLICE_MAX_CHARS
+        # Verify startup slice always includes the directives footer and fits SLICE_MAX_BYTES
         slice_text = MEMGRAPH.render_startup_slice(self.db)
-        self.assertLessEqual(len(slice_text), MEMGRAPH.SLICE_MAX_CHARS)
+        self.assertLessEqual(len(slice_text.encode("utf-8")), MEMGRAPH.SLICE_MAX_BYTES)
         self.assertIn(
             f"- Full untruncated text of all {len(live_texts)} directives:"
             " memgraph/memgraph directives --page 1",
@@ -320,7 +327,7 @@ class DirectivesAndRecallTests(EndToEndLifecycleTests):
             "- Full untruncated text of all 1 directives: memgraph/memgraph directives --page 1",
             slice_text,
         )
-        self.assertLessEqual(len(slice_text), MEMGRAPH.SLICE_MAX_CHARS)
+        self.assertLessEqual(len(slice_text.encode("utf-8")), MEMGRAPH.SLICE_MAX_BYTES)
 
     def test_recall_returns_full_permanent_directives_and_marks_other_previews(self) -> None:
         # A decision that names Pavel and says it is verbatim remains a decision;

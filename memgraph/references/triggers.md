@@ -1,81 +1,85 @@
 # When to recall, when to write
 
-This is the decision tree the agent should follow, not a policy — policies live in `policies` and are loaded via `session-context`.
+Decision tree for agents using `memgraph` (schema v4 / governance v6). Policies themselves live in `policies` and are loaded via `session-context` and `directives`.
 
 ## Decision: should I recall?
 
 ```
 New session started
-   └── Startup integration runs → session-context loaded → no further recall needed yet.
+   └── Startup integration delivers digest or runs session-context → then directives --page 1 through end of directives.
 
 User message arrives
-   ├── trivial (typo fix, formatting, one-line renaming, factual question about the message itself)
+   ├── trivial (typo fix, formatting, one-line rename, question about the message itself)
    │      → no recall
-   ├── request involves the codebase or previous work
-   │      ├── matches an existing policy/decision/gotcha keyword I already see in session-context
-   │      │      → answer from session-context, optional targeted recall for confirmation
+   ├── involves codebase or previous work
+   │      ├── already answered by policy/decision/gotcha/lesson in session-context or directives
+   │      │      → answer directly, optional targeted recall to confirm
    │      └── otherwise
    │             → ONE recall for the concrete sub-problem
-   └── request mentions an unfamiliar term, service, module, file, or bug symptom
-          → recall with that phrase as query, optional type filter (claim,event,decision)
+   └── mentions unfamiliar term, service, module, file, or bug symptom
+          → recall "<phrase>" --type claim,event,decision (use show <id> if truncated)
 
 Before opening a new WF
-   → next-wf (no recall) + recall "<tranche name> <topic>" to verify no open tail
+   → next-wf (offline SQL) + recall "<tranche> <topic>" to check for open tails
 Before committing or pushing
    → no recall (git hygiene is local)
 Unclear code behavior ("why does this fail?", "what should this do?")
    → recall "<symptom>" --type claim,event,decision
+Looking up closed orders
+   → recall "<query>" (done and cancelled orders show their status)
+Looking up pruned history
+   → recall "<query>" --archived (keyword search, no API call)
 ```
 
-Budget heuristic: one recall per distinct sub-problem. Do not chain recalls to refine a query — widen `--k` or add `--type` filter instead.
+Budget heuristic: one `recall` per distinct sub-problem. Widen `--k` or adjust `--type` rather than chaining near-duplicate queries.
 
 ## Decision: should I write?
 
 ```
-Owner states a standing rule / permanent criterion (applies for the life of the project)
-   → record-order --category standing_rule (or write-policy / write-claim --type rule --actor owner)
+Owner states a standing rule / permanent criterion
+   → write-policy --actor owner (or write-claim --type rule --actor owner)
 Owner gives an operational order ("check email", "send 7 applications", "close window")
-   → open-order (or record-order --category operational_order; tracks partial progress, leaves active search on close-order)
-Owner sets a temporary stop or restriction ("stop freelance until Connects decision")
-   → set-hold (local offline SQL, no API call; surfaced FIRST in session-context; check-hold in scripts)
+   → open-order (inbox|open) → order-status → close-order (done|cancelled; stays in recall)
+Owner sets a temporary stop or restriction
+   → set-hold (no API call; surfaced FIRST in session-context; check-hold exits 10 in scripts; lift-hold --actor owner to lift)
 Owner grants a one-off approval (expense, irreversible action, opening a window)
-   → create-approval (reserve-approval atomically before action; resolve-approval after)
-Finished implementing an agent design choice that will affect future tasks
-   → write-decision (title + summary + decision + rationale + consequences; NEVER supersedes owner directives)
-Found a runtime trap that a future session must know
-   → write-claim --type gotcha (attach to entity if one exists)
-Uncovered a new service / module / external system
-   → write-entity
-Encountered a new alias for an existing entity
-   → alias-entity --canonical <name> --add '["alias"]'
-Opened a new WF
-   → open-wf (emits task_assignment event)
-Transitioned WF status
-   → wf-status (emits appropriate orchestration event; reports open_linked_orders without blind auto-close)
-Opened or closed a run
-   → open-run / close-run
+   → create-approval (open) → use-approval (atomic open -> used BEFORE the action) / cancel-approval
+Session starts, changes state, or closes; project added or status changes
+   → session-upsert (--status closed to close); project-upsert
+Learned a reusable lesson tied to a future trigger situation
+   → write-claim --type lesson --trigger "<when to recall>" --statement "<lesson>" (never ages out)
+Finished an agent design choice affecting future tasks
+   → write-decision [--order-id OID] [--durable] (never supersedes owner directives)
+Found a runtime trap future sessions must avoid
+   → write-claim --type gotcha [--trigger "<when to recall>"] [--entity <canonical>]
+Discovered a new service / module / external system or alias
+   → write-entity / alias-entity --canonical <name> --add '["alias"]'
+Opened a new WF / transitioned WF status
+   → open-wf / wf-status (emits orchestration_event; syncs index_docs)
+Opened or closed a run / tranche
+   → open-run / close-run; open-tranche / update-tranche / close-tranche
 Finished a review pass
    → write-review
-Linked two existing objects (supersedes, implements, caused_by, depends_on, …)
-   → write-relation (authority-checked: agent records cannot supersede/invalidate owner directives)
+Linked two existing objects (supersedes, implements, caused_by, depends_on, ...)
+   → write-relation (exit 3 if non-owner attempts to supersede/invalidate owner records)
 ```
 
-Write cadence: write at the moment the fact appears, not in a closing batch. The test for every record: which future session breaks without it? A command that exited 0, a file that was read, a re-check that changed nothing is not a record; the WF status and the commit already carry it.
+Write cadence: record outcomes as they happen, not in a closing batch. Skip routine reads, passing commands, and unchanged rechecks.
 
 ```
 session-context prints a Maintenance line
-   → prune --list FILE, read every line and mark `keep`, then prune --apply FILE, then prune --pairs; commit .agent/memory.db
+   → prune --list FILE, read every line and mark keep, prune --apply FILE, prune --pairs; commit .agent/memory.db
 A new decision replaces an earlier one
-   → write-decision --relation supersedes --relates-to <old id>, in the same command
+   → write-decision --relation supersedes --relates-to <old id> in the same command
 ```
 
 ## Anti-patterns
 
-- Hand-crafting `INSERT` into `index_docs`/`memory_vec`/`embedding_meta` — the four-table invariant will break.
-- Calling a different embedding model or different dimensionality — verify phase flags the mismatch.
-- Hand-crafting `INSERT` into `chunks` or `sources` — the raw layer is written only by the migration pipeline and by `ingest-docs`; after committing new or revised repo documents, run `memgraph ingest-docs` instead. An external Markdown archive enters only after an explicit owner instruction through `memgraph ingest-docs --external-root <git-root>`, followed by `verify-doc-index`.
-- Writing `status='active'` while a superseding row is already active — use `write-policy --retires` or `write-decision` with explicit supersede relation.
-- Recording operational tasks ("check email", "close window") as `policy` or `claim --type rule` — they pollute `directives`; use `open-order` and close with `close-order`.
-- Attempting to supersede or invalidate an owner directive (`policy` or `claim(rule)`) with an agent `decision` or non-owner `claim` — rejected by the engine (`authority violation`).
-- Auto-closing an operational order just because a `workflow_task` finished — verify actual items done/obsolete first via `order-status` / `close-order`.
-- Closing a run with `closed_accepted` while `review_gates` for any of its WFs have `verdict IN ('fail', 'findings')` without a follow-up `pass`/`accepted` — violates `No Forward Progress With Open Tails`.
+- Hand-crafting `INSERT` into `index_docs`/`memory_vec`/`embedding_meta` — breaks four-table atomicity.
+- Calling a different embedding model or dimensionality — rejected by schema constraints.
+- Hand-crafting `INSERT` into `chunks` or `sources` — use `memgraph/memgraph ingest-docs` (and `verify-doc-index`) after committing doc changes; `--external-root <git-root>` requires explicit owner approval.
+- Auto-assigning `--actor owner` or attempting to supersede/invalidate/cancel an `owner` record (`policy`, `claim(rule)`, `hold`, `task`) as an agent, or using `--actor owner` without the literal quote and source session — rejected with exit code `3` (`2` for a missing quote or session).
+- Recording operational tasks in `policies` or `claim --type rule` — pollutes `directives`; use `open-order` and `close-order`.
+- Executing a gated one-off action without checking `check-hold` and spending the approval via `use-approval`.
+- Auto-closing an operational order just because a `workflow_task` finished — verify actual completion and run `order-status` / `close-order`.
+- Closing a run with `closed_accepted` while any WF `review_gates` have unresolved `fail` or `findings` — violates `No Forward Progress With Open Tails`.

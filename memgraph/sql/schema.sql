@@ -1,5 +1,5 @@
--- memgraph-memory: SQLite schema v3 (core v1 + governance v1)
--- Source of truth: PRD-memory-migration v2 §7 + WF-17 governance layer.
+-- memgraph-memory: SQLite schema v4 (core v4 + governance v6)
+-- Source of truth: schema.sql (core + simplified governance/sessions/projects).
 -- Tables: meta, migration_log, objects, sources, chunks,
 --   policies, tranches, runs, workflow_tasks, workflow_dependencies,
 --   orchestration_events, review_gates,
@@ -7,7 +7,7 @@
 --   generated_views, index_docs,
 --   memory_fts (FTS5), memory_vec (vec0),
 --   embedding_meta, extraction_cache,
---   record_provenance, task_meta, task_workflow_links, holds, approvals.
+--   record_provenance, task_meta, holds, approvals, sessions, projects.
 -- Apply via: sqlite3 .agent/memory.db.tmp < schema.sql
 -- (sqlite-vec must be loaded BEFORE running schema.sql for memory_vec to work)
 
@@ -31,9 +31,8 @@ CREATE TABLE meta (
 );
 
 INSERT INTO meta(key, value) VALUES
-  ('schema_version', '3'),
-  ('governance_schema_version', '5'),
-  ('holds_audit_status', 'verified'),
+  ('schema_version', '4'),
+  ('governance_schema_version', '6'),
   ('storage', 'sqlite-memory-graph'),
   ('raw_layer', 'enabled'),
   ('operational_layer', 'enabled'),
@@ -44,7 +43,6 @@ INSERT INTO meta(key, value) VALUES
   ('embedding_model', 'text-embedding-3-small'),
   ('embedding_dimensions', '512'),
   ('extraction_provider', 'openai'),
-  ('extraction_model', 'gpt-4.1-mini'),
   ('sqlite_vec_version', 'pinned-at-install'),
   ('external_memory_service', 'disabled'),
   ('mcp_required', 'false');
@@ -379,11 +377,12 @@ CREATE TABLE claims (
   claim_type TEXT NOT NULL CHECK (
     claim_type IN (
       'fact', 'requirement', 'constraint', 'assumption',
-      'rule', 'observation', 'gotcha', 'risk', 'status'
+      'rule', 'observation', 'gotcha', 'risk', 'status', 'lesson'
     )
   ),
   statement TEXT NOT NULL,
   normalized_statement TEXT NOT NULL DEFAULT '',
+  trigger_when TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'active' CHECK (
     status IN ('active', 'superseded', 'invalidated', 'uncertain', 'archived')
   ),
@@ -449,7 +448,7 @@ CREATE TABLE tasks (
   title TEXT NOT NULL,
   summary TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL CHECK (
-    status IN ('open', 'in_progress', 'blocked', 'done', 'cancelled', 'archived')
+    status IN ('inbox', 'open', 'in_progress', 'blocked', 'done', 'cancelled', 'archived')
   ),
   priority TEXT NOT NULL DEFAULT 'normal' CHECK (
     priority IN ('low', 'normal', 'high', 'critical')
@@ -623,40 +622,9 @@ CREATE TABLE extraction_cache (
 );
 
 -- ===========================================================================
--- 7.25 Governance layer (WF-17): utterances, provenance, operational orders, holds, approvals
--- Additive tables: safe to create on existing v1/v2/v3 DBs without altering core tables.
+-- 7.25 Governance layer (v6): provenance, task_meta, holds, approvals, sessions, projects
+-- Additive tables: safe to create on existing DBs without altering core tables.
 -- ===========================================================================
-CREATE TABLE IF NOT EXISTS owner_utterances (
-  id INTEGER PRIMARY KEY,
-  actor TEXT NOT NULL DEFAULT 'owner' CHECK (actor IN ('owner')),
-  source_session TEXT NOT NULL DEFAULT '',
-  source_ref TEXT NOT NULL DEFAULT '',
-  full_verbatim TEXT NOT NULL,
-  dedup_key TEXT NOT NULL DEFAULT '',
-  delivered_by TEXT NOT NULL DEFAULT '',
-  origin_db TEXT NOT NULL DEFAULT '',
-  origin_ref TEXT NOT NULL DEFAULT '',
-  session_log_ref TEXT NOT NULL DEFAULT '',
-  session_log_event TEXT NOT NULL DEFAULT '',
-  owner_event_at INTEGER,
-  question_hash TEXT NOT NULL DEFAULT '',
-  parse_status TEXT NOT NULL DEFAULT 'raw' CHECK (
-    parse_status IN ('raw', 'parsed_complete')
-  ),
-  expected_parts_digest TEXT NOT NULL DEFAULT '',
-  verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
-    verification_level IN ('verified', 'declared', 'legacy')
-  ),
-  verified_at INTEGER,
-  recorded_at INTEGER NOT NULL,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_utterances_origin ON owner_utterances(origin_db, origin_ref)
-  WHERE origin_db != '' AND origin_ref != '';
-CREATE UNIQUE INDEX IF NOT EXISTS idx_utterances_dedup ON owner_utterances(dedup_key)
-  WHERE dedup_key != '';
-
 CREATE TABLE IF NOT EXISTS record_provenance (
   object_id INTEGER PRIMARY KEY REFERENCES objects(id) ON DELETE CASCADE,
   actor TEXT NOT NULL CHECK (actor IN ('owner', 'megaorchestrator', 'agent', 'system', 'legacy')),
@@ -666,26 +634,10 @@ CREATE TABLE IF NOT EXISTS record_provenance (
   scope TEXT NOT NULL DEFAULT '',
   permanence_reason TEXT NOT NULL DEFAULT '',
   delivered_by TEXT NOT NULL DEFAULT '',
-  origin_db TEXT NOT NULL DEFAULT '',
-  origin_id INTEGER,
-  origin_ref TEXT NOT NULL DEFAULT '',
-  session_log_ref TEXT NOT NULL DEFAULT '',
-  owner_event_at INTEGER,
-  utterance_id INTEGER REFERENCES owner_utterances(id) ON DELETE SET NULL,
-  verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
-    verification_level IN ('verified', 'declared', 'legacy')
-  ),
-  verified_at INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_provenance_actor ON record_provenance(actor, verification_level);
-CREATE INDEX IF NOT EXISTS idx_provenance_origin ON record_provenance(origin_db, origin_id)
-  WHERE origin_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_provenance_origin_ref ON record_provenance(origin_db, origin_ref)
-  WHERE origin_db != '' AND origin_ref != '';
-CREATE INDEX IF NOT EXISTS idx_provenance_utterance ON record_provenance(utterance_id)
-  WHERE utterance_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_provenance_actor ON record_provenance(actor);
 
 CREATE TABLE IF NOT EXISTS task_meta (
   task_object_id INTEGER PRIMARY KEY REFERENCES objects(id) ON DELETE CASCADE,
@@ -700,12 +652,6 @@ CREATE TABLE IF NOT EXISTS task_meta (
   items_done INTEGER NOT NULL DEFAULT 0,
   items_obsolete INTEGER NOT NULL DEFAULT 0,
   items_cancelled INTEGER NOT NULL DEFAULT 0,
-  done_items_json TEXT NOT NULL DEFAULT '[]'
-    CHECK (json_valid(done_items_json) AND json_type(done_items_json) = 'array'),
-  obsolete_items_json TEXT NOT NULL DEFAULT '[]'
-    CHECK (json_valid(obsolete_items_json) AND json_type(obsolete_items_json) = 'array'),
-  cancelled_items_json TEXT NOT NULL DEFAULT '[]'
-    CHECK (json_valid(cancelled_items_json) AND json_type(cancelled_items_json) = 'array'),
   obsolete_reason TEXT NOT NULL DEFAULT '',
   cancelled_reason TEXT NOT NULL DEFAULT '',
   closed_reason TEXT NOT NULL DEFAULT '',
@@ -713,14 +659,6 @@ CREATE TABLE IF NOT EXISTS task_meta (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_task_meta_kind ON task_meta(kind);
-
-CREATE TABLE IF NOT EXISTS task_workflow_links (
-  task_object_id INTEGER NOT NULL REFERENCES objects(id) ON DELETE CASCADE,
-  workflow_task_id INTEGER NOT NULL REFERENCES workflow_tasks(id) ON DELETE CASCADE,
-  created_at INTEGER NOT NULL,
-  PRIMARY KEY (task_object_id, workflow_task_id)
-);
-CREATE INDEX IF NOT EXISTS idx_twl_wf ON task_workflow_links(workflow_task_id);
 
 CREATE TABLE IF NOT EXISTS holds (
   id INTEGER PRIMARY KEY,
@@ -734,87 +672,62 @@ CREATE TABLE IF NOT EXISTS holds (
   valid_until INTEGER,
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'lifted', 'expired')),
   actor TEXT NOT NULL DEFAULT 'megaorchestrator' CHECK (actor IN ('owner', 'megaorchestrator')),
+  source_session TEXT NOT NULL DEFAULT '',
   source_ref TEXT NOT NULL DEFAULT '',
-  origin_db TEXT NOT NULL DEFAULT '',
-  origin_id INTEGER,
-  origin_ref TEXT NOT NULL DEFAULT '',
-  session_log_ref TEXT NOT NULL DEFAULT '',
-  owner_event_at INTEGER,
-  utterance_id INTEGER REFERENCES owner_utterances(id) ON DELETE SET NULL,
-  verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
-    verification_level IN ('verified', 'declared', 'legacy')
-  ),
-  verified_at INTEGER,
   started_at INTEGER NOT NULL,
   lifted_at INTEGER,
   lifted_reason TEXT NOT NULL DEFAULT '',
   lifted_verbatim TEXT NOT NULL DEFAULT '',
   lifted_source_ref TEXT NOT NULL DEFAULT '',
-  lifted_origin_db TEXT NOT NULL DEFAULT '',
-  lifted_origin_ref TEXT NOT NULL DEFAULT '',
-  lifted_by_approval_id INTEGER,
-  partial_lifts_json TEXT NOT NULL DEFAULT '[]'
-    CHECK (json_valid(partial_lifts_json) AND json_type(partial_lifts_json) = 'array'),
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_holds_status ON holds(status, valid_until);
-CREATE INDEX IF NOT EXISTS idx_holds_origin_ref ON holds(origin_db, origin_ref)
-  WHERE origin_db != '' AND origin_ref != '';
 
 CREATE TABLE IF NOT EXISTS approvals (
   id INTEGER PRIMARY KEY,
-  source_object_id INTEGER REFERENCES objects(id) ON DELETE SET NULL,
   project TEXT NOT NULL DEFAULT '',
   action TEXT NOT NULL,
-  operation TEXT NOT NULL DEFAULT '',
   params_json TEXT NOT NULL DEFAULT '{}'
     CHECK (json_valid(params_json) AND json_type(params_json) = 'object'),
   question_text TEXT NOT NULL,
   owner_answer_verbatim TEXT NOT NULL,
-  consent_key TEXT NOT NULL DEFAULT '',
+  source_session TEXT NOT NULL DEFAULT '',
   source_ref TEXT NOT NULL DEFAULT '',
-  origin_db TEXT NOT NULL DEFAULT '',
-  origin_id INTEGER,
-  origin_ref TEXT NOT NULL DEFAULT '',
-  root_origin_db TEXT NOT NULL DEFAULT '',
-  root_origin_ref TEXT NOT NULL DEFAULT '',
-  session_log_ref TEXT NOT NULL DEFAULT '',
-  session_log_event TEXT NOT NULL DEFAULT '',
-  owner_event_at INTEGER,
-  question_verified INTEGER NOT NULL DEFAULT 0,
-  matched_source_text TEXT NOT NULL DEFAULT '',
-  decision_json TEXT NOT NULL DEFAULT '',
-  utterance_id INTEGER REFERENCES owner_utterances(id) ON DELETE SET NULL,
-  verification_level TEXT NOT NULL DEFAULT 'declared' CHECK (
-    verification_level IN ('verified', 'declared', 'legacy')
-  ),
-  verified_at INTEGER,
   max_amount REAL,
   currency TEXT NOT NULL DEFAULT '',
   valid_until INTEGER,
-  status TEXT NOT NULL DEFAULT 'available' CHECK (
-    status IN ('available', 'reserved', 'consumed', 'unknown', 'cancelled', 'expired')
-  ),
-  reserved_by TEXT NOT NULL DEFAULT '',
-  reserved_at INTEGER,
-  reservation_token TEXT NOT NULL DEFAULT '',
-  execution_claimed_at INTEGER,
-  execution_claimed_by TEXT NOT NULL DEFAULT '',
-  resolved_at INTEGER,
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'used', 'cancelled')),
+  used_by TEXT NOT NULL DEFAULT '',
+  used_at INTEGER,
   resolution_note TEXT NOT NULL DEFAULT '',
-  reconciliation_required INTEGER NOT NULL DEFAULT 0,
-  reconciliation_note TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, valid_until);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_approvals_unique_origin
-  ON approvals(origin_db, origin_ref)
-  WHERE origin_db != '' AND origin_ref != '';
-CREATE UNIQUE INDEX IF NOT EXISTS idx_approvals_unique_source
-  ON approvals(source_object_id)
-  WHERE source_object_id IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS idx_approvals_unique_consent_key
-  ON approvals(consent_key)
-  WHERE consent_key != '';
+
+CREATE TABLE IF NOT EXISTS sessions (
+  id INTEGER PRIMARY KEY,
+  session_id TEXT NOT NULL UNIQUE,
+  project TEXT NOT NULL DEFAULT '',
+  env TEXT NOT NULL DEFAULT '',
+  role TEXT NOT NULL DEFAULT '',
+  window_name TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'idle', 'closed')),
+  summary TEXT NOT NULL DEFAULT '',
+  started_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  closed_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status, updated_at);
+
+CREATE TABLE IF NOT EXISTS projects (
+  id INTEGER PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  path TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'archived')),
+  summary TEXT NOT NULL DEFAULT '',
+  activated_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_projects_status ON projects(status, updated_at);
