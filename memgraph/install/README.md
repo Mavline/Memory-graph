@@ -85,7 +85,7 @@ Without the key, `recall` and every embedding-write fail fast; only
     venv\Scripts\python.exe scripts\bootstrap.py --target <repo>  # Windows
 
 `<repo>` is the project root (use `.` if this folder sits at the root and you
-run from there). It applies the canonical schema (24 core + 5 governance tables
+run from there). It applies the canonical schema (24 core + 6 governance tables
 + FTS5 + sqlite-vec@512) into `<repo>/.agent/memory.db`. Refuses to clobber an
 existing DB unless you pass `--force` (which backs up the old one first).
 
@@ -123,7 +123,7 @@ Antigravity (`agy`) reads `AGENTS.md` from the start folder up to the repository
 root, so the same startup rule covers it.
 
 `session-context` is read-only SQL, so startup works offline and before the key is
-set. Its digest stays under 6,000 characters because Claude Code shows only a
+set. Its digest stays within 9,000 UTF-8 bytes because Claude Code shows only a
 2,000-character preview of hook output above 10,000 characters and Codex cuts it
 near 2,500 tokens.
 
